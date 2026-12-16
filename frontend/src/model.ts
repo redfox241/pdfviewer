@@ -161,6 +161,13 @@ export interface Settings {
   printConfigured: boolean;
 }
 
+export interface SignatureInfo {
+  id: string;
+  createdAt: string;
+  width: number;
+  height: number;
+}
+
 export interface PrintOutcome {
   mode: "dialog" | "viewer" | "exported" | "cancelled";
   path: string;

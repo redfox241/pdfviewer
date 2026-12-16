@@ -27,6 +27,7 @@ import (
 	"pdfviewer/internal/plugin"
 	"pdfviewer/internal/printstage"
 	"pdfviewer/internal/settings"
+	"pdfviewer/internal/signature"
 )
 
 const appVersion = "1.1.0"
@@ -36,26 +37,30 @@ const appVersion = "1.1.0"
 const maxBase64Fallback = 256 << 20
 
 type App struct {
-	ctx      context.Context
-	cfgDir   string
-	stream   *pdfstream.Server
-	settings *settings.Store
-	recent   *library.Store
-	notes    *notestore.Store
-	plugins  *plugin.Store
-	prints   *printstage.Store
+	ctx        context.Context
+	cfgDir     string
+	stream     *pdfstream.Server
+	settings   *settings.Store
+	recent     *library.Store
+	notes      *notestore.Store
+	plugins    *plugin.Store
+	prints     *printstage.Store
+	signatures *signature.Store
+	saveDialog func(context.Context, wruntime.SaveDialogOptions) (string, error)
+	openDialog func(context.Context, wruntime.OpenDialogOptions) (string, error)
 
-	mu          sync.Mutex
-	docs        map[string]docEntry
-	startupFile string
-	settingsErr string
-	libraryErr  string
-	notesErr    string
-	pluginErr   string
-	printErr    string
-	printLimit  int64
-	saveOnQuit  atomic.Bool
-	quitSaved   atomic.Bool
+	mu           sync.Mutex
+	docs         map[string]docEntry
+	startupFile  string
+	settingsErr  string
+	libraryErr   string
+	notesErr     string
+	pluginErr    string
+	printErr     string
+	signatureErr string
+	printLimit   int64
+	saveOnQuit   atomic.Bool
+	quitSaved    atomic.Bool
 
 	trMu      sync.Mutex
 	trCancels map[string]context.CancelFunc
@@ -89,6 +94,7 @@ type docEntry struct {
 	Name        string
 	Size        int64
 	Fingerprint string
+	Transient   bool
 }
 
 // DocInfo is returned to the frontend when a document is opened.
@@ -152,6 +158,12 @@ func NewApp() *App {
 		a.printErr = err.Error()
 	}
 	a.prints = prints
+
+	sigs, err := signature.New(filepath.Join(cfgDir, "signatures"))
+	if err != nil {
+		a.signatureErr = err.Error()
+	}
+	a.signatures = sigs
 
 	for _, arg := range os.Args[1:] {
 		if strings.HasPrefix(arg, "-") {
@@ -240,6 +252,9 @@ func (a *App) StartupWarnings() []string {
 	}
 	if a.pluginErr != "" {
 		out = append(out, "插件目录初始化失败："+a.pluginErr)
+	}
+	if a.signatureErr != "" {
+		out = append(out, "签名库初始化失败："+a.signatureErr)
 	}
 	return out
 }
@@ -830,6 +845,242 @@ func (a *App) RevealFile(path string) {
 	}
 }
 
+// ---------------------------------------------------------------- editing
+
+// PickPDFSource picks an external PDF used for inserting pages. It registers a
+// transient stream token without touching recent files or reading data.
+func (a *App) PickPDFSource() (*DocInfo, error) {
+	if a.ctx == nil && a.openDialog == nil {
+		return nil, fmt.Errorf("应用尚未就绪")
+	}
+	path, err := a.showOpenDialog(wruntime.OpenDialogOptions{
+		Title: "选择要插入的 PDF",
+		Filters: []wruntime.FileFilter{
+			{DisplayName: "PDF 文档 (*.pdf)", Pattern: "*.pdf;*.PDF"},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, nil
+	}
+	if !strings.EqualFold(filepath.Ext(path), ".pdf") {
+		return nil, fmt.Errorf("仅支持 PDF 文件")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取文件：%w", err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("这是一个文件夹")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("不是普通文件")
+	}
+	token, err := a.stream.Add(abs)
+	if err != nil {
+		return nil, fmt.Errorf("无法打开文件：%w", err)
+	}
+	name := filepath.Base(abs)
+	a.mu.Lock()
+	a.docs[token] = docEntry{Path: abs, Name: name, Size: info.Size(), Transient: true}
+	a.mu.Unlock()
+	a.logf("pick external pdf %q size=%d", abs, info.Size())
+	return &DocInfo{
+		Token: token,
+		Path:  abs,
+		Name:  name,
+		Size:  info.Size(),
+		URL:   "/pdf/" + token,
+	}, nil
+}
+
+// PickImage asks for a local image and returns it as a data URL.
+func (a *App) PickImage() (string, error) {
+	if a.ctx == nil && a.openDialog == nil {
+		return "", fmt.Errorf("应用尚未就绪")
+	}
+	path, err := a.showOpenDialog(wruntime.OpenDialogOptions{
+		Title: "选择图片",
+		Filters: []wruntime.FileFilter{
+			{DisplayName: "图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.PNG;*.JPG;*.JPEG;*.WEBP;*.BMP;*.GIF"},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return "", nil
+	}
+	return readImageDataURL(path)
+}
+
+func readImageDataURL(path string) (string, error) {
+	ext := strings.ToLower(filepath.Ext(path))
+	mime := map[string]string{
+		".png":  "image/png",
+		".jpg":  "image/jpeg",
+		".jpeg": "image/jpeg",
+		".webp": "image/webp",
+		".bmp":  "image/bmp",
+		".gif":  "image/gif",
+	}[ext]
+	if mime == "" {
+		return "", fmt.Errorf("不支持的图片格式")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("无法读取图片：%w", err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("这是一个文件夹")
+	}
+	if info.Size() > 20<<20 {
+		return "", fmt.Errorf("图片过大（上限 20 MB）")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("无法读取图片：%w", err)
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// ListSignatures returns metadata for the local signature library.
+func (a *App) ListSignatures() []signature.Signature {
+	if a.signatures == nil {
+		return []signature.Signature{}
+	}
+	return a.signatures.List()
+}
+
+// SaveSignature stores a hand-drawn transparent PNG signature.
+func (a *App) SaveSignature(pngBase64 string) (signature.Signature, error) {
+	if a.signatures == nil {
+		return signature.Signature{}, fmt.Errorf("签名库不可用：%s", a.signatureErr)
+	}
+	return a.signatures.SavePNG(pngBase64)
+}
+
+// ReadSignature returns a stored signature as a PNG data URL.
+func (a *App) ReadSignature(id string) (string, error) {
+	if a.signatures == nil {
+		return "", fmt.Errorf("签名库不可用：%s", a.signatureErr)
+	}
+	raw, err := a.signatures.ReadPNG(id)
+	if err != nil {
+		return "", err
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// DeleteSignature removes a stored signature.
+func (a *App) DeleteSignature(id string) error {
+	if a.signatures == nil {
+		return fmt.Errorf("签名库不可用：%s", a.signatureErr)
+	}
+	return a.signatures.Delete(id)
+}
+
+func resolvePathForCompare(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	clean := filepath.Clean(abs)
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return eval
+	}
+	dir := filepath.Dir(clean)
+	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(evalDir, filepath.Base(clean))
+	}
+	return clean
+}
+
+func pathsEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.EqualFold(resolvePathForCompare(a), resolvePathForCompare(b))
+}
+
+func editedDefaultName(docName string, extract bool) string {
+	base := filepath.Base(strings.TrimSpace(docName))
+	if ext := filepath.Ext(base); ext != "" {
+		base = strings.TrimSuffix(base, ext)
+	}
+	if base == "" || base == "." {
+		base = "文档"
+	}
+	if extract {
+		return base + "-提取.pdf"
+	}
+	return base + "-edited.pdf"
+}
+
+// SaveEditedPDF stores a staged edit/extract PDF at a user-selected path. The
+// original PDF and any inserted external source PDFs are protected from
+// overwrite.
+func (a *App) SaveEditedPDF(id, defaultName, kind string, protectedPaths []string) (string, error) {
+	job, ok := a.printJob(id)
+	if !ok {
+		return "", fmt.Errorf("编辑文件已失效，请重试")
+	}
+	if a.ctx == nil && a.saveDialog == nil {
+		return "", fmt.Errorf("应用尚未就绪")
+	}
+	extract := kind == "extract"
+	name := filepath.Base(strings.TrimSpace(defaultName))
+	if name == "" || name == "." {
+		name = editedDefaultName(job.DocName, extract)
+	}
+	if !strings.EqualFold(filepath.Ext(name), ".pdf") {
+		name += ".pdf"
+	}
+	dir := filepath.Dir(job.DocPath)
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		dir = ""
+	}
+	title := "保存编辑副本"
+	if extract {
+		title = "提取所选页面"
+	}
+	path, err := a.showSaveDialog(wruntime.SaveDialogOptions{
+		Title:            title,
+		DefaultDirectory: dir,
+		DefaultFilename:  name,
+		Filters: []wruntime.FileFilter{
+			{DisplayName: "PDF 文档 (*.pdf)", Pattern: "*.pdf"},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return "", nil
+	}
+	if !strings.EqualFold(filepath.Ext(path), ".pdf") {
+		path += ".pdf"
+	}
+	protected := append([]string{}, protectedPaths...)
+	protected = append(protected, job.DocPath)
+	for _, p := range protected {
+		if pathsEqual(path, p) {
+			return "", fmt.Errorf("原文件只读，请另存为副本")
+		}
+	}
+	if err := a.prints.SaveTo(job.ID, path); err != nil {
+		return "", err
+	}
+	a.logf("saved edited pdf doc=%q kind=%s to=%q", job.DocPath, kind, path)
+	return path, nil
+}
+
 // ---------------------------------------------------------------- printing
 
 // PrintOutcome tells the UI how a staged PDF left the application.
@@ -843,6 +1094,10 @@ type PrintOutcome struct {
 // It is deliberately unexported so Wails does not expose it as a frontend
 // binding.
 func (a *App) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/edit/stage" {
+		a.serveStage(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/print/") {
 		a.servePrint(w, r)
 		return
@@ -855,6 +1110,10 @@ func (a *App) servePrint(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	a.serveStage(w, r)
+}
+
+func (a *App) serveStage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -982,8 +1241,28 @@ func (a *App) printJob(id string) (printstage.Job, bool) {
 	return a.prints.Get(id)
 }
 
-func (a *App) saveStaged(job printstage.Job, defaultName string) (string, error) {
+func (a *App) showOpenDialog(opts wruntime.OpenDialogOptions) (string, error) {
+	if a.openDialog != nil {
+		return a.openDialog(a.ctx, opts)
+	}
 	if a.ctx == nil {
+		return "", fmt.Errorf("应用尚未就绪")
+	}
+	return wruntime.OpenFileDialog(a.ctx, opts)
+}
+
+func (a *App) showSaveDialog(opts wruntime.SaveDialogOptions) (string, error) {
+	if a.saveDialog != nil {
+		return a.saveDialog(a.ctx, opts)
+	}
+	if a.ctx == nil {
+		return "", fmt.Errorf("应用尚未就绪")
+	}
+	return wruntime.SaveFileDialog(a.ctx, opts)
+}
+
+func (a *App) saveStaged(job printstage.Job, defaultName string) (string, error) {
+	if a.ctx == nil && a.saveDialog == nil {
 		return "", fmt.Errorf("应用尚未就绪")
 	}
 	name := filepath.Base(strings.TrimSpace(defaultName))
@@ -997,7 +1276,7 @@ func (a *App) saveStaged(job printstage.Job, defaultName string) (string, error)
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		dir = ""
 	}
-	path, err := wruntime.SaveFileDialog(a.ctx, wruntime.SaveDialogOptions{
+	path, err := a.showSaveDialog(wruntime.SaveDialogOptions{
 		Title:            "导出带标注的 PDF",
 		DefaultDirectory: dir,
 		DefaultFilename:  name,

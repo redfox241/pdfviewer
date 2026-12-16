@@ -176,6 +176,10 @@
           <button id="btn-night" class="icon-btn" title="夜间模式">
             <svg class="icon"><use href="#i-moon" /></svg>
           </button>
+          <button id="btn-edit" class="tbtn" title="编辑 PDF" disabled>
+            <svg class="icon"><use href="#i-pen" /></svg>
+            <span>编辑</span>
+          </button>
           <button id="btn-print" class="icon-btn" title="打印… (⌘P)" disabled>
             <svg class="icon"><use href="#i-printer" /></svg>
           </button>
@@ -278,6 +282,28 @@
           </div>
 
           <div id="zoom-badge" class="zoom-badge hidden">100%</div>
+
+          <div id="edit-toolbar" class="edit-toolbar hidden" role="toolbar" aria-label="PDF 编辑工具">
+            <button class="edit-tool-btn" data-edit-tool="select" title="选择 (V)">选择</button>
+            <button class="edit-tool-btn" data-edit-tool="source" title="修改原 PDF 文字（真正删除原文字后替换）">改原文</button>
+            <button class="edit-tool-btn" data-edit-tool="text" title="文字">文字</button>
+            <button class="edit-tool-btn" data-edit-tool="image" title="图片">图片</button>
+            <button class="edit-tool-btn" data-edit-tool="signature" title="签名">签名</button>
+            <button class="edit-tool-btn" data-edit-tool="whiteout" title="遮盖（非脱敏）">遮盖</button>
+            <span class="edit-sep"></span>
+            <button class="edit-tool-btn" id="edit-delete-page" title="删除所选页面">删除页</button>
+            <button class="edit-tool-btn" id="edit-rotate-left" title="向左旋转所选页面">左转</button>
+            <button class="edit-tool-btn" id="edit-rotate-right" title="向右旋转所选页面">右转</button>
+            <button class="edit-tool-btn" id="edit-blank-page" title="在所选页后插入空白页">空白页</button>
+            <button class="edit-tool-btn" id="edit-duplicate-page" title="复制所选页面">复制页</button>
+            <button class="edit-tool-btn" id="edit-merge" title="从其他 PDF 插入页面">插入 PDF</button>
+            <button class="edit-tool-btn" id="edit-extract" title="提取所选页为新 PDF">提取所选</button>
+            <span class="edit-sep"></span>
+            <button class="edit-tool-btn" id="edit-undo" title="撤销 (⌘Z)">撤销</button>
+            <button class="edit-tool-btn" id="edit-redo" title="重做 (⇧⌘Z)">重做</button>
+            <button class="edit-tool-btn primary" id="edit-save" title="保存编辑副本 (⌘S)">保存</button>
+          </div>
+          <div id="edit-props" class="edit-props hidden" role="group" aria-label="对象属性"></div>
 
           <div id="search-panel" class="search-panel hidden">
             <div class="search-row">

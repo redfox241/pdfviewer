@@ -11,6 +11,8 @@
 - **导航**：缩略图侧栏、PDF 大纲、标注列表
 - **搜索**：文档内全文搜索、结果列表、上下跳转、区分大小写
 - **打印与导出**：把当前标注以矢量方式叠加到原 PDF 上，打印时可选全部 / 当前页 / 页码范围与「仅含标注页」；也可导出带标注的 PDF 副本（正文仍可选中、搜索，含可搜索的便签附录）
+- **PDF 编辑**：阅读/编辑双模式，原文件只读、保存始终另存为新副本；支持页面删除、旋转、拖拽重排、复制、插入空白页、从其他 PDF 插入页面、提取所选页；可在页面上叠加文字（中文字体）、图片、手写签名（本地签名库）与遮盖块（视觉遮盖，非脱敏）；页面与对象操作共用完整撤销/重做，保存时可选择叠加当前标注
+- **修改原 PDF 文字**：编辑模式「改原文」工具用 MuPDF.js 提取原文字行，点击即可改写；保存时先用 MuPDF 真正删除原文字（redaction，不是白块遮盖），再叠加替换文字，支持删除原文（清空文字）、缩放/旋转/换色；自动识别原字体衬线/等宽/粗斜体并匹配 Times/Helvetica/Courier 等内置字体（中文自动回退 Noto Sans SC），属性条可手动切换字体/样式并对齐原文字基线；扫描件等无文字层的 PDF 需先 OCR。*MuPDF.js 为 AGPL-3.0 / 商业双授权，闭源分发前请阅读 `THIRD_PARTY_NOTICES.md`*
 - **翻译与查词**：选中文字 → 右键 →「翻译为中文」或「查词」；整句翻译后会按单词列出音标、词性和全部释义，在线翻译（OpenAI 兼容 / DeepL / Google / 百度 / 有道）与离线词典都以可选插件提供，默认不安装
 - **本地优先**：默认完全离线、无账号、无遥测；仅在你安装并启用在线翻译插件后，才会按插件声明的域名发起请求。阅读数据存本地 SQLite（WAL），旁挂 JSON 只用于导出/交换，原文件不变
 
@@ -21,9 +23,10 @@
 | 桌面框架 | Wails v2（WKWebView / WebView2，无 cgo） |
 | 后端 | Go 1.23+，负责窗口、文件流（支持 Range）、SQLite 持久化、设置、最近文件 |
 | 渲染 | pdf.js 4.10.38（文本层 + canvas，兼容 Safari 16.4+ WebView）；pdf-lib 1.17 + fontkit（打印/导出矢量叠加） |
+| 原文字编辑 | mupdf（MuPDF.js 1.28 WASM，AGPL-3.0 / 商业授权）——原文字行提取与真正 redaction；替换文字仍由 pdf-lib 绘制 |
 | 前端 | TypeScript + Vite，原生 DOM 组件 |
 
-详细设计见 [docs/DESIGN.md](docs/DESIGN.md)。PDF 格式科普：[网页版](docs/pdf-format-guide.html) · [PDF 版](docs/pdf-format-guide.pdf)。
+详细设计见 [docs/DESIGN.md](docs/DESIGN.md)；编辑功能方案与测试见 [docs/PDF_EDIT_DESIGN.md](docs/PDF_EDIT_DESIGN.md)、[docs/PDF_EDIT_TEST_PLAN.md](docs/PDF_EDIT_TEST_PLAN.md)。PDF 格式科普：[网页版](docs/pdf-format-guide.html) · [PDF 版](docs/pdf-format-guide.pdf)。
 
 ## 目录结构
 
@@ -38,6 +41,7 @@
 │   ├── library/            # 最近文件
 │   ├── pdfstream/          # 本地 PDF Range 流
 │   ├── printstage/         # 打印 PDF 暂存与临时文件清理
+│   ├── signature/          # 本地手写签名库（PNG + 索引）
 │   └── settings/           # 设置
 ├── plugins/                # 可打包的示例插件源码（默认不安装）
 ├── frontend/
@@ -46,6 +50,16 @@
 │   ├── src/print.ts        # 打印/导出流程、进度与取消
 │   ├── src/printcore.ts    # 范围解析、标注排序、PDF 坐标换算
 │   ├── src/print.worker.ts # 后台生成打印 PDF
+│   ├── src/editor.ts       # 编辑模式视图、对象交互、页面与缩略图操作
+│   ├── src/editcore.ts     # 编辑坐标/页面操作/命名等纯逻辑
+│   ├── src/textlayout.ts   # 编辑文本换行与度量
+│   ├── src/editpdf.ts      # 编辑副本/提取 PDF 生成（pdf-lib）
+│   ├── src/edit.worker.ts  # 后台生成编辑副本
+│   ├── src/editflow.ts     # 保存/提取流程与未保存守卫
+│   ├── src/signaturepad.ts # 手写签名与签名库弹窗
+│   ├── src/mupdf-ops.ts    # MuPDF 原文字提取与真正 redaction 操作
+│   ├── src/sourceText.worker.ts # 原文字行提取 Worker（懒加载 MuPDF WASM）
+│   ├── src/sourceTextCore.ts # MuPDF 文档缓存与行提取
 │   ├── src/styles.css      # 界面样式
 │   └── scripts/            # 构建前复制 cMaps / 字体 / wasm
 ├── build/                  # 图标与打包配置
@@ -104,8 +118,8 @@ pdfviewer-<版本>-macos-amd64.zip
 pdfviewer-<版本>-windows-x64.exe
 ```
 
-`build/bin/pdfviewer.app` 与 `build/bin/PDF Viewer.exe` 仍然保留，方便本地运行。
-通用的 `pdfviewer.app` 约 63 MB（arm64 + x86_64 两份），单架构 zip 约 31 MB。
+`build/bin/Pdfviewer.app` 与 `build/bin/PDF Viewer.exe` 仍然保留，方便本地运行。
+单架构 app 约 21 MB（包含 MuPDF.js WASM）。
 
 ### 发布
 
@@ -138,7 +152,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 win
 > macOS 包只能在 macOS 上构建；Windows 包可以在 macOS / Linux / Windows 上构建。
 > Windows 安装包需要 NSIS（`makensis`），参见 [Wails Windows Installer](https://wails.io/docs/guides/windows-installer/)。
 
-产物位于 `build/bin/`：macOS 为 `pdfviewer.app`，Windows 为 `PDF Viewer.exe`；分架构发布包
+产物位于 `build/bin/`：macOS 为 `Pdfviewer.app`，Windows 为 `PDF Viewer.exe`；分架构发布包
 （含版本号的 zip/exe）位于 `build/bin/artifacts/`。
 
 如果不想用脚本，也可以直接调用 Wails CLI：

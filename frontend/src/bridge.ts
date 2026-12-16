@@ -7,6 +7,7 @@ import type {
   RecentEntry,
   Settings,
   SidecarLoad,
+  SignatureInfo,
   TranslationResult,
 } from "./model";
 
@@ -75,6 +76,18 @@ export const api = {
   openPluginsDir: () => call<void>("OpenPluginsDir"),
   saveStagedPDF: (id: string, defaultName: string) =>
     call<string>("SaveStagedPDF", id, defaultName),
+  pickPDFSource: () => call<DocInfo | null>("PickPDFSource"),
+  pickImage: () => call<string>("PickImage"),
+  listSignatures: () => call<SignatureInfo[]>("ListSignatures"),
+  saveSignature: (pngBase64: string) => call<SignatureInfo>("SaveSignature", pngBase64),
+  readSignature: (id: string) => call<string>("ReadSignature", id),
+  deleteSignature: (id: string) => call<void>("DeleteSignature", id),
+  saveEditedPDF: (
+    id: string,
+    defaultName: string,
+    kind: "save" | "extract",
+    protectedPaths: string[],
+  ) => call<string>("SaveEditedPDF", id, defaultName, kind, protectedPaths),
   printStagedPDF: (id: string) => call<PrintOutcome>("PrintStagedPDF", id),
   discardStagedPDF: (id: string) => call<void>("DiscardStagedPDF", id),
   clearPrintCache: () => call<void>("ClearPrintCache"),

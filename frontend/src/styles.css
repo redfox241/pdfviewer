@@ -2663,3 +2663,461 @@ body.dock-dragging * {
   opacity: 0.42;
   cursor: default;
 }
+
+/* ------------------------------------------------------------------ editor */
+
+@font-face {
+  font-family: "PDFEditNoto";
+  src: url("/fonts/NotoSansSC-Regular.ttf") format("truetype");
+  font-display: swap;
+}
+
+#app.edit-mode #btn-search,
+#app.edit-mode #btn-night,
+#app.edit-mode #btn-read,
+#app.edit-mode #btn-spread,
+#app.edit-mode #tool-palette {
+  display: none !important;
+}
+
+#app.edit-mode .sidebar-head .tabs .tab:not([data-tab="thumbs"]) {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.doc-tab.dirty .doc-tab-name::after {
+  content: " •";
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.edit-viewer {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-sunken);
+  scrollbar-width: thin;
+}
+
+.edit-viewer::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.edit-viewer::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 32%, transparent);
+  border-radius: 10px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+.edit-viewer.tab-viewer.active {
+  display: block;
+}
+
+.edit-pages {
+  padding-top: 108px;
+}
+
+.edit-page {
+  overflow: visible;
+  contain: layout style;
+}
+
+.edit-viewer[data-edit-tool="text"] .edit-page,
+.edit-viewer[data-edit-tool="image"] .edit-page,
+.edit-viewer[data-edit-tool="signature"] .edit-page,
+.edit-viewer[data-edit-tool="whiteout"] .edit-page {
+  cursor: crosshair;
+}
+
+.edit-object-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.edit-obj {
+  position: absolute;
+  pointer-events: auto;
+  user-select: none;
+  cursor: move;
+  transform-origin: center center;
+  box-sizing: border-box;
+}
+
+.edit-obj.selected {
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.edit-obj-content {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.edit-obj img.edit-obj-content {
+  pointer-events: none;
+  user-select: none;
+  object-fit: fill;
+}
+
+.edit-whiteout {
+  pointer-events: none;
+}
+
+.edit-obj-text-content {
+  white-space: pre;
+  overflow: visible;
+  pointer-events: auto;
+  cursor: move;
+  line-height: 1.3;
+  outline: none;
+}
+
+.edit-obj-text-content.editing {
+  cursor: text;
+  user-select: text;
+  pointer-events: auto;
+  background: rgba(255, 255, 255, 0.92);
+  outline: 2px dashed var(--accent);
+  min-height: 1em;
+}
+
+.edit-handles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.edit-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin: 0;
+  background: #fff;
+  border: 1.5px solid var(--accent);
+  border-radius: 2px;
+  pointer-events: auto;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+.handle-nw { left: -5px; top: -5px; cursor: nwse-resize; }
+.handle-n { left: 50%; top: -5px; transform: translateX(-50%); cursor: ns-resize; }
+.handle-ne { right: -5px; top: -5px; cursor: nesw-resize; }
+.handle-e { right: -5px; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
+.handle-se { right: -5px; bottom: -5px; cursor: nwse-resize; }
+.handle-s { left: 50%; bottom: -5px; transform: translateX(-50%); cursor: ns-resize; }
+.handle-sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
+.handle-w { left: -5px; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
+
+.handle-rot {
+  left: 50%;
+  top: -30px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  cursor: grab;
+  background: var(--accent);
+  border-color: #fff;
+}
+
+.edit-toolbar,
+.edit-props {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 32px);
+  overflow-x: auto;
+  padding: 6px 8px;
+  background: color-mix(in srgb, var(--bg-elev) 94%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(10px);
+  scrollbar-width: none;
+}
+
+.edit-toolbar {
+  top: 12px;
+}
+
+.edit-props {
+  top: 58px;
+  padding: 5px 8px;
+  font-size: 12px;
+  gap: 8px;
+}
+
+.edit-toolbar::-webkit-scrollbar,
+.edit-props::-webkit-scrollbar {
+  display: none;
+}
+
+.edit-tool-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.edit-tool-btn:hover:not(:disabled) {
+  background: var(--bg-sunken);
+  color: var(--ink);
+}
+
+.edit-tool-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  font-weight: 600;
+}
+
+.edit-tool-btn.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.edit-tool-btn.primary:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+  filter: brightness(1.06);
+}
+
+.edit-tool-btn:disabled {
+  opacity: 0.4;
+}
+
+.edit-sep {
+  width: 1px;
+  height: 18px;
+  flex: none;
+  background: var(--line-strong);
+  margin: 0 2px;
+}
+
+.edit-props-label {
+  flex: none;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.edit-prop-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+
+.edit-prop-field input[type="number"] {
+  width: 56px;
+  height: 26px;
+  padding: 2px 6px;
+}
+
+.edit-prop-field select {
+  height: 26px;
+  padding: 2px 6px;
+  max-width: 150px;
+}
+
+.edit-prop-field input[type="color"] {
+  width: 30px;
+  height: 26px;
+  padding: 1px;
+  cursor: pointer;
+}
+
+.edit-prop-align {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.edit-context-menu {
+  position: fixed;
+  z-index: 200;
+  min-width: 112px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow-lg);
+}
+
+.edit-context-menu button {
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.edit-context-menu button:hover {
+  background: var(--bg-sunken);
+}
+
+.edit-thumb {
+  cursor: pointer;
+}
+
+.edit-thumb.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.edit-thumb.dragging {
+  opacity: 0.4;
+}
+
+.edit-thumb.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}
+
+.thumb-selected {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.7);
+  transition: opacity 120ms var(--ease), transform 120ms var(--ease);
+}
+
+.edit-thumb.selected .thumb-selected {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.edit-save-options .field {
+  margin-bottom: 12px;
+}
+
+/* signature dialog */
+
+.signature-pad-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.signature-pad {
+  width: 100%;
+  max-width: 440px;
+  height: 160px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  background:
+    linear-gradient(var(--line) 1px, transparent 1px) 0 75% / 100% 1px no-repeat,
+    #fff;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.signature-library {
+  margin-top: 14px;
+}
+
+.signature-library-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.signature-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 170px;
+  overflow: auto;
+}
+
+.signature-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  cursor: pointer;
+  background: #fff;
+}
+
+.signature-row:hover {
+  border-color: var(--accent);
+}
+
+.signature-row img {
+  height: 42px;
+  max-width: 220px;
+  object-fit: contain;
+  margin-right: auto;
+}
+
+.signature-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+/* original text replacement (MuPDF) */
+
+
+.edit-source-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.edit-source-line {
+  position: absolute;
+  pointer-events: auto;
+  cursor: text;
+  border: 1px dashed transparent;
+  border-radius: 2px;
+  background: transparent;
+  box-sizing: border-box;
+}
+
+.edit-source-line:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent);
+}
+
+.edit-redact-mask {
+  position: absolute;
+  background: #ffffff;
+  pointer-events: none;
+}
+
+.edit-viewer[data-edit-tool="source"] .edit-page {
+  cursor: text;
+}

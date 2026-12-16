@@ -129,7 +129,7 @@ export function friendlyPrintError(e: unknown): string {
   return raw || "生成打印文件失败";
 }
 
-function drawAnnotation(
+export function drawAnnotation(
   page: PDFPage,
   ann: Annotation,
   box: PdfPageBox,
@@ -221,7 +221,7 @@ function color(hex: string, alpha: number) {
   return rgb(c.r, c.g, c.b);
 }
 
-function appendNotes(
+export function appendNotes(
   doc: PDFDocument,
   notes: NotePlan[],
   size: { width: number; height: number },
@@ -283,7 +283,7 @@ function appendNotes(
   }
 }
 
-function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
+export function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
   const out: string[] = [];
   for (const paragraph of text.split(/\r?\n/)) {
     if (!paragraph) {

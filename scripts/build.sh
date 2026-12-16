@@ -114,7 +114,7 @@ package_mac() {
   local arch="$1"
   local ver
   ver="$(version)"
-  local app="$ROOT/build/bin/pdfviewer.app"
+  local app="$ROOT/build/bin/Pdfviewer.app"
   [[ -d "$app" ]] || die "未找到 $app"
   mkdir -p "$ARTIFACTS"
   local out="$ARTIFACTS/pdfviewer-${ver}-macos-${arch}.zip"
@@ -136,9 +136,23 @@ package_win() {
   printf '发布包: %s (%s)\n' "$out" "$(du -h "$out" | cut -f1)"
 }
 
+normalize_mac_bundle_name() {
+  local lower="$ROOT/build/bin/pdfviewer.app"
+  local upper="$ROOT/build/bin/Pdfviewer.app"
+  local tmp="$ROOT/build/bin/.Pdfviewer-rename.app"
+  if [[ -d "$lower" ]]; then
+    # Case-only rename on case-insensitive APFS needs an intermediate name.
+    rm -rf "$tmp"
+    mv "$lower" "$tmp"
+    rm -rf "$upper"
+    mv "$tmp" "$upper"
+  fi
+}
+
 build_mac_arch() {
   local arch="$1"
   build "$2" "darwin/$arch"
+  normalize_mac_bundle_name
   package_mac "$arch"
 }
 

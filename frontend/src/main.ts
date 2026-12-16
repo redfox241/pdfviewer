@@ -17,8 +17,19 @@ import {
   uid,
 } from "./model";
 import { Viewer, type SearchResult, type SelectionPayload } from "./viewer";
-import { buildPrintPlan, exportSummary, planSummary, type PrintOptions } from "./printcore";
+import { buildPrintPlan, exportSummary, parsePageSpec, planSummary, type PrintOptions } from "./printcore";
 import { runExport, runPrint, type PrintContext, type PrintToast } from "./print";
+import { Editor, type EditorEvents } from "./editor";
+import { isIdentityPageList } from "./editcore";
+import { executeEditExport } from "./edit";
+import { openSignatureDialog } from "./signaturepad";
+import {
+  advancedFeatureWarning,
+  needsLargeEditConfirm,
+  resolveUnsavedGuard,
+  type FlowRequest,
+} from "./editflow";
+import type { EditFontFamily, EditFontStyle, EditObject, EditTool } from "./edit-types";
 
 function $<T extends HTMLElement>(selector: string): T {
   const el = document.querySelector(selector);
@@ -60,6 +71,9 @@ const modalHost = $("#modal-host");
 const btnRead = $("#btn-read");
 const btnNight = $("#btn-night");
 const btnPrint = $<HTMLButtonElement>("#btn-print");
+const btnEdit = $<HTMLButtonElement>("#btn-edit");
+const editToolbar = $("#edit-toolbar");
+const editProps = $("#edit-props");
 
 interface DocTab {
   id: string;
@@ -76,6 +90,12 @@ interface DocTab {
   scrollSaveTimer: number;
   readingSave: DocumentSave<ReturnType<Viewer["readingState"]>>;
   annotationsSave: DocumentSave<Annotation[]>;
+  mode: "read" | "edit";
+  editScroller: HTMLElement | null;
+  editor: Editor | null;
+  editDirty: boolean;
+  editOpening: boolean;
+  transientTokens: string[];
 }
 
 type ToolDock = "top" | "left" | "right";
@@ -183,16 +203,28 @@ function applyTheme(): void {
 }
 
 function updatePrintButton(): void {
-  btnPrint.disabled = !activeTab || !activeTab.ready || opening;
+  btnPrint.disabled = !activeTab || !activeTab.ready || opening || activeTab.mode === "edit";
 }
 
 function updateSpreadButton(): void {
-  const ready = activeTab?.ready ?? false;
+  const ready = (activeTab?.ready ?? false) && activeTab?.mode !== "edit";
   const spread = activeTab?.viewer.isTwoPageView() ?? false;
   btnSpread.disabled = !ready;
   btnSpread.classList.toggle("active", spread);
   btnSpread.setAttribute("aria-pressed", String(spread));
   btnSpread.title = spread ? "切换到单页视图" : "切换到双页视图";
+}
+
+function updateEditButton(): void {
+  const tab = activeTab;
+  btnEdit.disabled = !tab || !tab.ready || opening || tab.closing || (tab.editOpening ?? false);
+  btnEdit.classList.toggle("active", tab?.mode === "edit");
+  btnEdit.title = tab?.mode === "edit" ? "退出编辑，返回阅读" : "编辑 PDF";
+  btnEdit.querySelector("span")!.textContent = tab?.mode === "edit" ? "完成" : "编辑";
+}
+
+function isEditing(tab: DocTab | null = activeTab): tab is DocTab & { editor: Editor } {
+  return Boolean(tab && tab.mode === "edit" && tab.editor);
 }
 
 // ---------------------------------------------------------------- events
@@ -208,6 +240,7 @@ function handleReady(tab: DocTab, pages: number): void {
   updateReadButton(tab);
   updatePrintButton();
   updateSpreadButton();
+  updateEditButton();
   if (!sidebar.classList.contains("collapsed")) void refreshSidebar();
   updatePageInput(tab.viewer.getCurrentPage());
   handleZoomChange(tab, tab.viewer.getScale(), tab.viewer.getZoomMode());
@@ -215,6 +248,7 @@ function handleReady(tab: DocTab, pages: number): void {
 }
 
 function handlePageChange(tab: DocTab, page: number): void {
+  if (tab.mode === "edit") return;
   if (activeTab === tab) {
     updatePageInput(page);
     updateReadButton(tab);
@@ -224,6 +258,7 @@ function handlePageChange(tab: DocTab, page: number): void {
 }
 
 function handleZoomChange(tab: DocTab, scale: number, mode: string): void {
+  if (tab.mode === "edit") return;
   if (activeTab === tab) applyZoomUI(scale, mode, true);
   scheduleReadingSave(tab, 600);
 }
@@ -329,6 +364,12 @@ function createTab(info: DocInfo): DocTab {
     scrollSaveTimer: 0,
     readingSave: new DocumentSave((payload) => api.saveReading(info.token, payload, tab.viewer.getPages())),
     annotationsSave: new DocumentSave((payload) => api.saveAnnotations(info.token, payload)),
+    mode: "read",
+    editScroller: null,
+    editor: null,
+    editDirty: false,
+    editOpening: false,
+    transientTokens: [],
   };
 
   tab.viewer = new Viewer(scroller, pages, settings, {
@@ -395,6 +436,7 @@ function activateTab(tab: DocTab): void {
       hideAnnotationPopover();
       activeTab.viewer.scrollRatio();
       activeTab.scroller.classList.remove("active");
+      activeTab.editScroller?.classList.remove("active");
       activeTab.tabEl.classList.remove("active");
     }
     activeTab = tab;
@@ -402,7 +444,8 @@ function activateTab(tab: DocTab): void {
     currentDoc = tab.info;
     sidecar = tab.sidecar;
     clearPendingSelection();
-    tab.scroller.classList.add("active");
+    tab.scroller.classList.toggle("active", tab.mode === "read");
+    tab.editScroller?.classList.toggle("active", tab.mode === "edit");
     tab.tabEl.classList.add("active");
   }
 
@@ -410,8 +453,10 @@ function activateTab(tab: DocTab): void {
   syncActiveUI(tab);
   setLoading(!tab.ready);
   if (tab.ready) {
-    viewer.setTool(activeTool, toolColor);
-    viewer.setNightMode(settings.nightMode);
+    if (tab.mode !== "edit") {
+      viewer.setTool(activeTool, toolColor);
+      viewer.setNightMode(settings.nightMode);
+    }
   }
   if (!sidebar.classList.contains("collapsed")) void refreshSidebar();
 
@@ -426,6 +471,24 @@ function syncActiveUI(tab: DocTab): void {
   emptyEl.classList.add("hidden");
   updatePrintButton();
   updateSpreadButton();
+  updateEditButton();
+  if (tab.mode === "edit" && tab.editor) {
+    const ed = tab.editor;
+    appEl.classList.add("edit-mode");
+    palette.classList.add("hidden");
+    editToolbar.classList.remove("hidden");
+    pageTotal.textContent = String(ed.getPages());
+    updatePageInput(ed.getCurrentPage());
+    applyZoomUI(ed.getScale(), ed.getZoomMode(), false);
+    progressFill.style.width = "0%";
+    btnRead.classList.remove("active");
+    updateEditToolbar(tab);
+    updatePropsBar(ed.getSelectedObject());
+    return;
+  }
+  appEl.classList.remove("edit-mode");
+  editToolbar.classList.add("hidden");
+  editProps.classList.add("hidden");
   if (!tab.ready) {
     palette.classList.add("hidden");
     pageTotal.textContent = "…";
@@ -454,6 +517,10 @@ function showEmptyState(): void {
   setLoading(false);
   emptyEl.classList.remove("hidden");
   palette.classList.add("hidden");
+  appEl.classList.remove("edit-mode");
+  editToolbar.classList.add("hidden");
+  editProps.classList.add("hidden");
+  updateEditButton();
   pageTotal.textContent = "0";
   pageInput.value = "1";
   progressFill.style.width = "0%";
@@ -477,7 +544,12 @@ function resetSearchUI(): void {
 
 async function closeTab(tab: DocTab, save = true): Promise<void> {
   if (tab.closing || quitting) return;
+  if (save && tab.mode === "edit" && tab.editor?.isDirty()) {
+    const ok = await guardEditorDirty(tab);
+    if (!ok) return;
+  }
   tab.closing = true;
+  updateEditButton();
   try {
     if (save && tab.ready) await flushTabUntilSaved(tab);
   } catch (e) {
@@ -501,6 +573,10 @@ async function closeTab(tab: DocTab, save = true): Promise<void> {
   const progress = tab.ready ? tab.viewer.getProgress() : 0;
   if (wasActive) activeTab = null;
   tab.viewer.destroy();
+  tab.editor?.destroy();
+  tab.editor = null;
+  tab.editScroller?.remove();
+  tab.editScroller = null;
   tab.scroller.remove();
   tab.tabEl.remove();
   if (wasActive) {
@@ -522,6 +598,14 @@ async function closeTab(tab: DocTab, save = true): Promise<void> {
   } catch {
     /* ignore */
   }
+  for (const token of tab.transientTokens) {
+    try {
+      await api.closeDocument(token);
+    } catch {
+      /* ignore */
+    }
+  }
+  tab.transientTokens = [];
 
   await refreshRecent();
 }
@@ -711,6 +795,12 @@ function wireQuitSave(): void {
 
 async function saveBeforeQuit(): Promise<void> {
   if (quitting) return;
+  const dirtyEdits = tabs.filter((t) => t.mode === "edit" && t.editor?.isDirty());
+  for (const tab of dirtyEdits) {
+    if (activeTab !== tab) activateTab(tab);
+    const ok = await guardEditorDirty(tab);
+    if (!ok) return;
+  }
   quitting = true;
   appEl.inert = true;
   modalHost.inert = true;
@@ -760,10 +850,60 @@ function updateNightButton(): void {
 
 function cycleZoomMode(): void {
   if (!activeTab) return;
+  if (isEditing(activeTab)) {
+    const ed = activeTab.editor;
+    const mode = ed.getZoomMode();
+    if (mode === "fit-width") ed.fitPage();
+    else if (mode === "fit-page") ed.actualSize();
+    else ed.fitWidth();
+    return;
+  }
   const mode = viewer.getZoomMode();
   if (mode === "fit-width") viewer.fitPage();
   else if (mode === "fit-page") viewer.actualSize();
   else viewer.fitWidth();
+}
+
+function uiPrevPage(): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.prevPage();
+  else activeTab.viewer.prevPage();
+}
+
+function uiNextPage(): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.nextPage();
+  else activeTab.viewer.nextPage();
+}
+
+function uiGoToPage(n: number): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.goToPage(n);
+  else activeTab.viewer.goToPage(n);
+}
+
+function uiZoomBy(factor: number): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.zoomBy(factor);
+  else activeTab.viewer.zoomBy(factor);
+}
+
+function uiFitWidth(): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.fitWidth();
+  else activeTab.viewer.fitWidth();
+}
+
+function uiFitPage(): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.fitPage();
+  else activeTab.viewer.fitPage();
+}
+
+function uiActualSize(): void {
+  if (!activeTab) return;
+  if (isEditing(activeTab)) activeTab.editor.actualSize();
+  else activeTab.viewer.actualSize();
 }
 
 // ---------------------------------------------------------------- tool dock
@@ -2074,6 +2214,17 @@ async function refreshSidebar(): Promise<void> {
     sidebarBody.innerHTML = "";
     return;
   }
+  if (isEditing(activeTab)) {
+    if (sidebarTab !== "thumbs") {
+      sidebarTab = "thumbs";
+      document.querySelectorAll<HTMLElement>(".tab").forEach((t) => {
+        t.classList.toggle("active", t.dataset.tab === "thumbs");
+      });
+    }
+    sidebarBody.innerHTML = "";
+    await activeTab.editor.renderThumbnails(sidebarBody);
+    return;
+  }
   if (sidebarTab === "thumbs") {
     await viewer.renderThumbnails(sidebarBody);
   } else if (sidebarTab === "outline") {
@@ -2156,6 +2307,7 @@ function typeLabel(type: Annotation["type"]): string {
 }
 
 function openSidebar(tab: "thumbs" | "outline" | "notes" = sidebarTab): void {
+  if (isEditing(activeTab) && tab !== "thumbs") tab = "thumbs";
   sidebarTab = tab;
   sidebar.classList.remove("collapsed");
   document.querySelectorAll<HTMLElement>(".tab").forEach((t) => {
@@ -2171,6 +2323,7 @@ function closeSidebar(): void {
 // ---------------------------------------------------------------- search
 
 function openSearch(): void {
+  if (isEditing(activeTab)) return;
   if (!activeTab) {
     toast("请先打开一份 PDF");
     return;
@@ -2645,7 +2798,7 @@ function escapeHtml(s: string): string {
 interface ModalAction {
   label: string;
   kind?: "primary" | "ghost" | "danger";
-  onClick: () => void | Promise<void> | undefined;
+  onClick: () => void | boolean | Promise<void | boolean | undefined> | undefined;
 }
 
 function showModal(opts: {
@@ -2750,6 +2903,604 @@ function toast(
   );
 }
 
+// ---------------------------------------------------------------- editing
+
+function updateTabDirtyVisual(tab: DocTab): void {
+  tab.tabEl.classList.toggle("dirty", tab.editDirty);
+  tab.tabEl.title = tab.editDirty ? `${tab.info.path}（有未保存的编辑）` : tab.info.path;
+}
+
+function createEditorForTab(tab: DocTab, editScroller: HTMLElement): Editor {
+  const events: EditorEvents = {
+    onReady: (pages) => {
+      if (activeTab !== tab) return;
+      pageTotal.textContent = String(pages);
+      updatePageInput(1);
+      setLoading(false);
+      updateEditToolbar(tab);
+    },
+    onPageChange: (page) => {
+      if (activeTab === tab) updatePageInput(page);
+    },
+    onZoomChange: (scale, mode) => {
+      if (activeTab === tab) applyZoomUI(scale, mode, false);
+    },
+    onDirtyChange: (dirty) => {
+      tab.editDirty = dirty;
+      updateTabDirtyVisual(tab);
+      if (activeTab === tab && tab.mode === "edit") updateEditToolbar(tab);
+    },
+    onSelectionChange: (obj) => {
+      if (activeTab === tab && tab.mode === "edit") updatePropsBar(obj);
+    },
+    onToolChange: () => {
+      if (activeTab === tab && tab.mode === "edit") updateEditToolbar(tab);
+    },
+    onPagesChange: () => {
+      if (activeTab !== tab) return;
+      const ed = tab.editor;
+      if (ed && tab.mode === "edit") {
+        pageTotal.textContent = String(ed.getPages());
+        updatePageInput(ed.getCurrentPage());
+        updateEditToolbar(tab);
+      }
+      if (!sidebar.classList.contains("collapsed")) void refreshSidebar();
+    },
+    onToast: (message, kind) => toast(message, kind ?? "info"),
+    requestImage: async () => {
+      try {
+        return await api.pickImage();
+      } catch (e) {
+        toast(`选择图片失败：${errorText(e)}`, "error");
+        return null;
+      }
+    },
+    requestSignature: async () => {
+      try {
+        return await openSignatureDialog();
+      } catch (e) {
+        toast(`打开签名失败：${errorText(e)}`, "error");
+        return null;
+      }
+    },
+  };
+  return new Editor(editScroller, events);
+}
+
+async function confirmLargeEdit(tab: DocTab): Promise<boolean> {
+  return new Promise((resolve) => {
+    let answered = false;
+    const body = document.createElement("div");
+    const mb = Math.round(tab.info.size / 1024 / 1024);
+    body.innerHTML = `<p class="print-summary">《${escapeHtml(tab.info.name)}》约 ${mb} MB，有 ${tab.viewer.getPages()} 页。编辑时需要载入整份 PDF，可能较慢，但不会修改原文件。</p>`;
+    showModal({
+      title: "文档较大",
+      body,
+      actions: [
+        {
+          label: "取消",
+          kind: "ghost",
+          onClick: () => {
+            answered = true;
+            resolve(false);
+          },
+        },
+        {
+          label: "继续编辑",
+          kind: "primary",
+          onClick: () => {
+            answered = true;
+            resolve(true);
+          },
+        },
+      ],
+      onClose: () => {
+        if (!answered) resolve(false);
+      },
+    });
+  });
+}
+
+async function enterEditMode(tab: DocTab): Promise<void> {
+  if (tab.mode === "edit" || tab.editOpening || tab.closing) return;
+  if (!tab.ready) {
+    toast("文档仍在加载", "info");
+    return;
+  }
+  if (needsLargeEditConfirm(tab.info.size, tab.viewer.getPages())) {
+    const ok = await confirmLargeEdit(tab);
+    if (!ok) return;
+  }
+  tab.editOpening = true;
+  updateEditButton();
+  try {
+    if (!tab.editor) {
+      const editScroller = document.createElement("main");
+      editScroller.className = "edit-viewer tab-viewer";
+      editScroller.dataset.tool = "select";
+      viewerHost.append(editScroller);
+      tab.editScroller = editScroller;
+      const ed = createEditorForTab(tab, editScroller);
+      tab.editor = ed;
+      tab.scroller.classList.remove("active");
+      editScroller.classList.add("active");
+      tab.mode = "edit";
+      setLoading(true);
+      try {
+        await ed.open(tab.info);
+      } catch (e) {
+        ed.destroy();
+        tab.editor = null;
+        tab.editScroller = null;
+        editScroller.remove();
+        tab.mode = "read";
+        tab.scroller.classList.add("active");
+        setLoading(false);
+        toast(`无法进入编辑模式：${errorText(e)}`, "error");
+        if (!sidebar.classList.contains("collapsed")) void refreshSidebar();
+        return;
+      }
+      setLoading(false);
+    } else {
+      tab.mode = "edit";
+      tab.scroller.classList.remove("active");
+      tab.editScroller?.classList.add("active");
+    }
+    closeSearch();
+    hideContextMenu();
+    hideTransCard();
+    hideAnnotationPopover();
+    appEl.classList.add("edit-mode");
+    palette.classList.add("hidden");
+    editToolbar.classList.remove("hidden");
+    if (!sidebar.classList.contains("collapsed")) void refreshSidebar();
+    requestAnimationFrame(() => {
+      if (activeTab === tab && tab.mode === "edit" && tab.editor) {
+        tab.editor.fitWidth();
+        syncActiveUI(tab);
+      }
+    });
+    syncActiveUI(tab);
+  } finally {
+    tab.editOpening = false;
+    updateEditButton();
+  }
+}
+
+function exitEditMode(tab: DocTab): void {
+  if (tab.mode !== "edit") return;
+  tab.mode = "read";
+  tab.editScroller?.classList.remove("active");
+  tab.scroller.classList.add("active");
+  closeSearch();
+  hideContextMenu();
+  syncActiveUI(tab);
+  updateEditButton();
+  if (!sidebar.classList.contains("collapsed")) void refreshSidebar();
+}
+
+async function toggleEditMode(): Promise<void> {
+  const tab = activeTab;
+  if (!tab || !tab.ready || opening || tab.closing) return;
+  if (tab.mode === "edit") {
+    exitEditMode(tab);
+    return;
+  }
+  await enterEditMode(tab);
+}
+
+function updateEditToolbar(tab: DocTab | null = activeTab): void {
+  if (!tab || tab !== activeTab || !isEditing(tab)) {
+    editToolbar.classList.add("hidden");
+    editProps.classList.add("hidden");
+    editProps.innerHTML = "";
+    return;
+  }
+  editToolbar.classList.remove("hidden");
+  const ed = tab.editor;
+  editToolbar.querySelectorAll<HTMLElement>("[data-edit-tool]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.editTool === ed.getTool());
+  });
+  const undoBtn = $("#edit-undo") as HTMLButtonElement;
+  const redoBtn = $("#edit-redo") as HTMLButtonElement;
+  undoBtn.disabled = !ed.canUndo();
+  redoBtn.disabled = !ed.canRedo();
+  updatePropsBar(ed.getSelectedObject());
+}
+
+function updatePropsBar(obj: EditObject | null): void {
+  if (!isEditing(activeTab) || !obj) {
+    editProps.classList.add("hidden");
+    editProps.innerHTML = "";
+    return;
+  }
+  const ed = activeTab.editor;
+  editProps.classList.remove("hidden");
+  const actions = `
+    <button class="edit-tool-btn" data-prop-act="front" type="button">置顶</button>
+    <button class="edit-tool-btn" data-prop-act="back" type="button">置底</button>
+    <button class="edit-tool-btn" data-prop-act="delete" type="button">删除</button>`;
+  if (obj.kind === "text") {
+    const family = obj.fontFamily ?? "noto-sans";
+    const fontStyle = obj.fontStyle ?? "regular";
+    const opt = (value: string, label: string, current: string) =>
+      `<option value="${value}"${value === current ? " selected" : ""}>${label}</option>`;
+    editProps.innerHTML = `
+      <span class="edit-props-label">${obj.replaceOriginal ? "替换原文" : "文字"}</span>
+      <label class="edit-prop-field" title="Times/Helvetica/Courier 仅支持西文；含中文时自动回退 Noto Sans SC">字体
+        <select data-prop="fontFamily">
+          ${opt("noto-sans", "Noto Sans SC", family)}
+          ${opt("times", "Times", family)}
+          ${opt("helvetica", "Helvetica", family)}
+          ${opt("courier", "Courier", family)}
+        </select>
+      </label>
+      <label class="edit-prop-field">样式
+        <select data-prop="fontStyle"${family === "noto-sans" ? " disabled" : ""}>
+          ${opt("regular", "常规", fontStyle)}
+          ${opt("bold", "粗体", fontStyle)}
+          ${opt("italic", "斜体", fontStyle)}
+          ${opt("bold-italic", "粗斜体", fontStyle)}
+        </select>
+      </label>
+      <label class="edit-prop-field">字号
+        <input type="number" data-prop="fontSize" min="6" max="144" step="1" value="${Math.round(obj.fontSize)}" />
+      </label>
+      <label class="edit-prop-field">颜色
+        <input type="color" data-prop="color" value="${escapeHtml(obj.color)}" />
+      </label>
+      <span class="edit-prop-align">
+        <button class="edit-tool-btn" data-align="left" type="button">左对齐</button>
+        <button class="edit-tool-btn" data-align="center" type="button">居中</button>
+        <button class="edit-tool-btn" data-align="right" type="button">右对齐</button>
+      </span>
+      <span class="edit-sep"></span>
+      ${actions}`;
+    editProps.querySelectorAll<HTMLButtonElement>("[data-align]").forEach((btn) => {
+      const align = btn.dataset.align as "left" | "center" | "right";
+      btn.classList.toggle("active", obj.align === align);
+      btn.addEventListener("click", () => ed.updateSelectedTextProps({ align }));
+    });
+  } else if (obj.kind === "whiteout") {
+    editProps.innerHTML = `
+      <span class="edit-props-label">遮盖（非脱敏）</span>
+      <label class="edit-prop-field">颜色
+        <input type="color" data-prop="color" value="${escapeHtml(obj.color)}" />
+      </label>
+      <span class="edit-sep"></span>
+      ${actions}`;
+  } else {
+    editProps.innerHTML = `
+      <span class="edit-props-label">${obj.kind === "image" ? "图片" : "签名"}</span>
+      <span class="edit-sep"></span>
+      ${actions}`;
+  }
+
+  editProps.querySelectorAll<HTMLInputElement>("input[data-prop]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const current = ed.getSelectedObject();
+      if (!current) return;
+      if (input.dataset.prop === "fontSize") {
+        const value = Number(input.value);
+        if (Number.isFinite(value)) {
+          ed.updateSelectedTextProps({ fontSize: Math.min(144, Math.max(6, value)) });
+        }
+      } else if (input.dataset.prop === "color") {
+        if (current.kind === "text") ed.updateSelectedTextProps({ color: input.value });
+        else if (current.kind === "whiteout") ed.updateSelectedWhiteoutColor(input.value);
+      }
+    });
+  });
+  editProps.querySelectorAll<HTMLSelectElement>("select[data-prop]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const current = ed.getSelectedObject();
+      if (!current || current.kind !== "text") return;
+      if (select.dataset.prop === "fontFamily") {
+        ed.updateSelectedTextProps({ fontFamily: select.value as EditFontFamily });
+      } else if (select.dataset.prop === "fontStyle") {
+        ed.updateSelectedTextProps({ fontStyle: select.value as EditFontStyle });
+      }
+    });
+  });
+  editProps.querySelectorAll<HTMLButtonElement>("[data-prop-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switch (btn.dataset.propAct) {
+        case "front":
+          ed.bringSelectedToFront();
+          break;
+        case "back":
+          ed.bringSelectedToBack();
+          break;
+        case "delete":
+          ed.deleteSelectedObject();
+          break;
+      }
+    });
+  });
+}
+
+function showUnsavedPrompt(): Promise<"save" | "discard" | "cancel"> {
+  return new Promise((resolve) => {
+    let answered = false;
+    const body = document.createElement("div");
+    body.innerHTML = `
+      <p class="print-summary">当前编辑尚未保存。是否保存为新的 PDF 副本？</p>
+      <p class="print-summary muted">原 PDF 不会被修改；放弃后本次编辑将丢失。</p>`;
+    showModal({
+      title: "未保存的编辑",
+      body,
+      actions: [
+        {
+          label: "取消",
+          kind: "ghost",
+          onClick: () => {
+            answered = true;
+            resolve("cancel");
+          },
+        },
+        {
+          label: "放弃",
+          kind: "danger",
+          onClick: () => {
+            answered = true;
+            resolve("discard");
+          },
+        },
+        {
+          label: "保存",
+          kind: "primary",
+          onClick: () => {
+            answered = true;
+            resolve("save");
+          },
+        },
+      ],
+      onClose: () => {
+        if (!answered) resolve("cancel");
+      },
+    });
+  });
+}
+
+function guardEditorDirty(tab: DocTab): Promise<boolean> {
+  const ed = tab.editor;
+  if (!ed || !ed.isDirty()) return Promise.resolve(true);
+  return resolveUnsavedGuard(true, () => showUnsavedPrompt(), async () => {
+    return await saveEditCopy(tab);
+  });
+}
+
+function promptSaveOptions(tab: DocTab): Promise<{ includeAnnotations: boolean } | null> {
+  return new Promise(async (resolve) => {
+    const ed = tab.editor;
+    if (!ed) {
+      resolve(null);
+      return;
+    }
+    const snap = ed.getSnapshot();
+    const structureChanged = !isIdentityPageList(snap.pages, tab.viewer.getPages());
+    let features: string[] = [];
+    if (structureChanged) {
+      try {
+        features = await ed.getAdvancedFeatures();
+      } catch {
+        features = [];
+      }
+    }
+    let answered = false;
+    const body = document.createElement("div");
+    body.className = "print-panel edit-save-options";
+    const warning = advancedFeatureWarning(features);
+    body.innerHTML = `
+      <p class="print-summary">将保存 ${snap.pages.length} 页为新的 PDF 副本，原文件不会被修改。</p>
+      <div class="field row">
+        <label>同时叠加当前标注（默认不叠加）</label>
+        <input type="checkbox" data-k="include" />
+      </div>
+      <p class="print-summary muted">标注保存在本地阅读库；勾选后会把当前标注矢量叠加到副本中，正文仍可选中、搜索。</p>
+      ${warning ? `<p class="print-summary error" data-k="warning">${escapeHtml(warning)}</p>` : ""}`;
+    const box = body.querySelector<HTMLInputElement>('[data-k="include"]')!;
+    showModal({
+      title: "保存编辑副本",
+      body,
+      focus: box,
+      actions: [
+        {
+          label: "取消",
+          kind: "ghost",
+          onClick: () => {
+            answered = true;
+            resolve(null);
+          },
+        },
+        {
+          label: "保存…",
+          kind: "primary",
+          onClick: () => {
+            answered = true;
+            resolve({ includeAnnotations: box.checked });
+          },
+        },
+      ],
+      onClose: () => {
+        if (!answered) resolve(null);
+      },
+    });
+  });
+}
+
+async function saveEditCopy(tab: DocTab): Promise<boolean> {
+  if (!isEditing(tab)) return false;
+  if (document.querySelector(".print-progress")) return false;
+  const opts = await promptSaveOptions(tab);
+  if (!opts) return false;
+  const ed = tab.editor;
+  const snap = ed.getSnapshot();
+  if (!snap.pages.length) {
+    toast("至少保留一页", "error");
+    return false;
+  }
+  const req: FlowRequest = {
+    doc: tab.info,
+    pages: snap.pages,
+    objects: snap.objects,
+    assets: ed.getAssetsRecord(),
+    externalSources: ed.getExternalSourcesRecord(),
+    annotations: tab.viewer.getAnnotations(),
+    includeAnnotations: opts.includeAnnotations,
+    protectedPaths: [tab.info.path, ...ed.getExternalSourcePaths()],
+    fontUrl: "/fonts/NotoSansSC-Regular.ttf",
+    originalUrl: tab.info.url,
+  };
+  const result = await executeEditExport("save", req, tab.info, {
+    toast: (message, kind, action) => toast(message, kind ?? "info", action),
+    openSaved: async (path) => {
+      ed.markSaved();
+      tab.editDirty = false;
+      updateTabDirtyVisual(tab);
+      if (activeTab === tab && tab.mode === "edit") updateEditToolbar(tab);
+      await openPath(path);
+    },
+  });
+  if (result.status === "saved") {
+    ed.markSaved();
+    tab.editDirty = false;
+    updateTabDirtyVisual(tab);
+    if (activeTab === tab && tab.mode === "edit") updateEditToolbar(tab);
+    return true;
+  }
+  return false;
+}
+
+async function extractSelectedPages(tab: DocTab): Promise<void> {
+  if (!isEditing(tab)) return;
+  if (document.querySelector(".print-progress")) return;
+  const ed = tab.editor;
+  const snap = ed.getExtractSnapshot();
+  if (!snap) {
+    toast("请先在缩略图栏选择要提取的页面", "error");
+    return;
+  }
+  const req: FlowRequest = {
+    doc: tab.info,
+    pages: snap.pages,
+    objects: snap.objects,
+    assets: ed.getAssetsRecord(),
+    externalSources: ed.getExternalSourcesRecord(),
+    annotations: [],
+    includeAnnotations: false,
+    protectedPaths: [tab.info.path, ...ed.getExternalSourcePaths()],
+    fontUrl: "/fonts/NotoSansSC-Regular.ttf",
+    originalUrl: tab.info.url,
+  };
+  await executeEditExport("extract", req, tab.info, {
+    toast: (message, kind, action) => toast(message, kind ?? "info", action),
+    openSaved: async (path) => {
+      await openPath(path);
+    },
+  });
+}
+
+async function promptInsertPDF(tab: DocTab): Promise<void> {
+  if (!isEditing(tab)) return;
+  if (document.querySelector(".print-progress") || modalHost.firstElementChild) return;
+  const ed = tab.editor;
+  let info: DocInfo | null = null;
+  try {
+    info = await api.pickPDFSource();
+  } catch (e) {
+    toast(`选择 PDF 失败：${errorText(e)}`, "error");
+    return;
+  }
+  if (!info) return;
+  let source: { key: string; numPages: number };
+  try {
+    source = await ed.createExternalSource(info);
+  } catch (e) {
+    toast(`无法读取 PDF：${errorText(e)}`, "error");
+    await api.closeDocument(info.token).catch(() => undefined);
+    return;
+  }
+  tab.transientTokens.push(info.token);
+
+  return new Promise((resolve) => {
+    let closed = false;
+    let closeModal: (() => void) | null = null;
+    const body = document.createElement("div");
+    body.className = "print-panel";
+    body.innerHTML = `
+      <div class="field">
+        <label>插入范围（共 ${source.numPages} 页）</label>
+        <input type="text" data-k="range" placeholder="如 1-3,5" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="field">
+        <label>插入位置</label>
+        <select data-k="place">
+          <option value="after">所选页之后</option>
+          <option value="before">所选页之前</option>
+          <option value="end">文档末尾</option>
+        </select>
+      </div>
+      <p class="print-summary" data-k="preview"></p>`;
+    const rangeInput = body.querySelector<HTMLInputElement>('[data-k="range"]')!;
+    const placeSel = body.querySelector<HTMLSelectElement>('[data-k="place"]')!;
+    const preview = body.querySelector<HTMLElement>('[data-k="preview"]')!;
+    rangeInput.value = `1-${source.numPages}`;
+    const refresh = () => {
+      const parsed = parsePageSpec(rangeInput.value, source.numPages);
+      preview.textContent = parsed.error
+        ? parsed.error
+        : `将插入 ${parsed.pages.length} 页：${parsed.pages.join(", ")}`;
+      preview.classList.toggle("error", Boolean(parsed.error));
+    };
+    rangeInput.addEventListener("input", refresh);
+    refresh();
+    closeModal = showModal({
+      title: "从 PDF 插入页面",
+      body,
+      focus: rangeInput,
+      actions: [
+        {
+          label: "取消",
+          kind: "ghost",
+          onClick: () => undefined,
+        },
+        {
+          label: "插入",
+          kind: "primary",
+          onClick: () => {
+            const parsed = parsePageSpec(rangeInput.value, source.numPages);
+            if (parsed.error) {
+              preview.textContent = parsed.error;
+              preview.classList.add("error");
+              return true;
+            }
+            try {
+              ed.insertExternalPages(
+                source.key,
+                parsed.pages.map((p) => p - 1),
+                placeSel.value as "before" | "after" | "end",
+              );
+              toast(`已插入 ${parsed.pages.length} 页`);
+            } catch (e) {
+              toast(`插入失败：${errorText(e)}`, "error");
+              return true;
+            }
+            return undefined;
+          },
+        },
+      ],
+      onClose: () => {
+        if (!closed) {
+          closed = true;
+          resolve();
+        }
+      },
+    });
+    void closeModal;
+  });
+}
+
 // ---------------------------------------------------------------- wiring
 
 function wireUI(): void {
@@ -2768,42 +3519,91 @@ function wireUI(): void {
   $("#btn-empty-open").addEventListener("click", () => void openDialog());
   $("#btn-tab-new").addEventListener("click", () => void openDialog());
 
-  $("#btn-prev").addEventListener("click", () => activeTab?.viewer.prevPage());
-  $("#btn-next").addEventListener("click", () => activeTab?.viewer.nextPage());
+  btnEdit.addEventListener("click", () => void toggleEditMode());
+
+  editToolbar.querySelectorAll<HTMLButtonElement>("[data-edit-tool]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!isEditing(activeTab)) return;
+      activeTab.editor.setTool(btn.dataset.editTool as EditTool);
+    });
+  });
+  $("#edit-delete-page").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.deleteSelectedPages();
+  });
+  $("#edit-rotate-left").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.rotateSelectedPages(-90);
+  });
+  $("#edit-rotate-right").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.rotateSelectedPages(90);
+  });
+  $("#edit-blank-page").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.insertBlankPage("after");
+  });
+  $("#edit-duplicate-page").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.duplicateSelectedPages();
+  });
+  $("#edit-merge").addEventListener("click", () => {
+    if (activeTab) void promptInsertPDF(activeTab);
+  });
+  $("#edit-extract").addEventListener("click", () => {
+    if (activeTab) void extractSelectedPages(activeTab);
+  });
+  $("#edit-undo").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.undo();
+  });
+  $("#edit-redo").addEventListener("click", () => {
+    if (isEditing(activeTab)) activeTab.editor.redo();
+  });
+  $("#edit-save").addEventListener("click", () => {
+    if (isEditing(activeTab)) void saveEditCopy(activeTab);
+  });
+
+  $("#btn-prev").addEventListener("click", () => uiPrevPage());
+  $("#btn-next").addEventListener("click", () => uiNextPage());
   pageInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
-      activeTab?.viewer.goToPage(Number(pageInput.value) || 1);
+      uiGoToPage(Number(pageInput.value) || 1);
       pageInput.blur();
     }
   });
   pageInput.addEventListener("blur", () => {
-    activeTab?.viewer.goToPage(Number(pageInput.value) || 1);
+    uiGoToPage(Number(pageInput.value) || 1);
   });
 
-  $("#btn-zoom-out").addEventListener("click", () => activeTab?.viewer.zoomBy(1 / 1.2));
-  $("#btn-zoom-in").addEventListener("click", () => activeTab?.viewer.zoomBy(1.2));
+  $("#btn-zoom-out").addEventListener("click", () => uiZoomBy(1 / 1.2));
+  $("#btn-zoom-in").addEventListener("click", () => uiZoomBy(1.2));
   $("#btn-zoom").addEventListener("click", cycleZoomMode);
-  $("#btn-fit").addEventListener("click", () => activeTab?.viewer.fitWidth());
+  $("#btn-fit").addEventListener("click", () => uiFitWidth());
   btnSpread.addEventListener("click", () => {
-    if (!activeTab?.ready) return;
+    if (!activeTab?.ready || isEditing(activeTab)) return;
     const v = activeTab.viewer;
     v.setTwoPageView(!v.isTwoPageView());
     updateSpreadButton();
   });
-  $("#btn-rotate").addEventListener("click", () => activeTab?.viewer.rotate(90));
+  $("#btn-rotate").addEventListener("click", () => {
+    if (!activeTab) return;
+    if (isEditing(activeTab)) activeTab.editor.rotateSelectedPages(90);
+    else activeTab.viewer.rotate(90);
+  });
 
   $("#btn-search").addEventListener("click", () => {
+    if (isEditing(activeTab)) return;
     if (searchPanel.classList.contains("hidden")) openSearch();
     else closeSearch();
   });
   $("#btn-night").addEventListener("click", () => {
+    if (isEditing(activeTab)) return;
     settings.nightMode = !settings.nightMode;
     for (const tab of tabs) tab.viewer.setNightMode(settings.nightMode);
     updateNightButton();
     void api.saveSettings(settings).catch(() => undefined);
   });
-  btnRead.addEventListener("click", () => activeTab?.viewer.toggleReadCurrent());
-  btnPrint.addEventListener("click", () => openPrintPanel());
+  btnRead.addEventListener("click", () => {
+    if (!isEditing(activeTab)) activeTab?.viewer.toggleReadCurrent();
+  });
+  btnPrint.addEventListener("click", () => {
+    if (!isEditing(activeTab)) openPrintPanel();
+  });
 
   $("#btn-sidebar").addEventListener("click", () => {
     if (sidebar.classList.contains("collapsed")) openSidebar();
@@ -2852,6 +3652,115 @@ function wireKeyboard(): void {
     const typing =
       e.target instanceof HTMLElement &&
       (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable);
+
+    if (isEditing(activeTab)) {
+      if (e.defaultPrevented) return;
+      if (modalHost.firstElementChild || document.querySelector(".print-progress")) return;
+      const ed = activeTab.editor;
+      if (mod && key.toLowerCase() === "s") {
+        e.preventDefault();
+        void saveEditCopy(activeTab);
+        return;
+      }
+      if (mod && key.toLowerCase() === "o") {
+        e.preventDefault();
+        void openDialog();
+        return;
+      }
+      if (mod && key.toLowerCase() === "w") {
+        e.preventDefault();
+        void closeTab(activeTab);
+        return;
+      }
+      if (mod && key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) ed.redo();
+        else ed.undo();
+        return;
+      }
+      if (mod && key.toLowerCase() === "y") {
+        e.preventDefault();
+        ed.redo();
+        return;
+      }
+      if (mod && (key === "=" || key === "+")) {
+        e.preventDefault();
+        uiZoomBy(1.2);
+        return;
+      }
+      if (mod && key === "-") {
+        e.preventDefault();
+        uiZoomBy(1 / 1.2);
+        return;
+      }
+      if (mod && key === "0") {
+        e.preventDefault();
+        uiActualSize();
+        return;
+      }
+      if (mod && key === "1") {
+        e.preventDefault();
+        uiFitWidth();
+        return;
+      }
+      if (mod && key === "2") {
+        e.preventDefault();
+        uiFitPage();
+        return;
+      }
+      if (mod && key.toLowerCase() === "f") {
+        e.preventDefault();
+        return;
+      }
+      if (mod || e.altKey) return;
+      if (typing) return;
+      if (key === "Escape") {
+        e.preventDefault();
+        ed.setTool("select");
+        return;
+      }
+      if (key === "Delete" || key === "Backspace") {
+        if (ed.getSelectedObject()) {
+          e.preventDefault();
+          ed.deleteSelectedObject();
+        }
+        return;
+      }
+      if (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") {
+        if (ed.getSelectedObject()) {
+          e.preventDefault();
+          const dx = key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0;
+          const dy = key === "ArrowUp" ? -1 : key === "ArrowDown" ? 1 : 0;
+          ed.nudgeSelected(dx, dy, e.shiftKey);
+        }
+        return;
+      }
+      if (key === "PageDown" || key === " ") {
+        e.preventDefault();
+        activeTab.editScroller?.scrollBy({ top: (activeTab.editScroller?.clientHeight ?? 400) * 0.9, behavior: "smooth" });
+        return;
+      }
+      if (key === "PageUp") {
+        e.preventDefault();
+        activeTab.editScroller?.scrollBy({ top: -(activeTab.editScroller?.clientHeight ?? 400) * 0.9, behavior: "smooth" });
+        return;
+      }
+      if (key === "Home") {
+        e.preventDefault();
+        ed.goToPage(1);
+        return;
+      }
+      if (key === "End") {
+        e.preventDefault();
+        ed.goToPage(ed.getPages());
+        return;
+      }
+      if (key === "v" || key === "V") {
+        ed.setTool("select");
+        return;
+      }
+      return;
+    }
 
     if (key === "Escape") {
       if (ctxMenu) {

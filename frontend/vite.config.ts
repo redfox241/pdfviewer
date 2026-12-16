@@ -6,6 +6,9 @@ export default defineConfig({
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 2000,
   },
+  worker: {
+    format: "es",
+  },
   server: {
     port: 5173,
     strictPort: true,
