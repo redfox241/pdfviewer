@@ -15,6 +15,7 @@ import {
   extractPages,
   insertionIndex,
   insertPages,
+  MIN_OBJECT_PT,
   moveObject,
   movePage,
   nudgeObject,
@@ -417,17 +418,23 @@ export class Editor {
   }
 
   undo(): void {
-    this.cancelTextEdit(false);
+    this.commitTextEdit();
     if (!this.history.undo()) return;
     this.setDirty(true);
-    this.events.onDirtyChange(this.dirty);
   }
 
   redo(): void {
-    this.cancelTextEdit(false);
+    this.commitTextEdit();
     if (!this.history.redo()) return;
     this.setDirty(true);
-    this.events.onDirtyChange(this.dirty);
+  }
+
+  /** Commits an in-progress inline text edit so snapshots and guards see it. */
+  commitTextEdit(): void {
+    if (!this.textEdit) return;
+    const element = this.textEdit.element;
+    this.finishTextEdit();
+    element.blur();
   }
 
   getTool(): EditTool {
@@ -450,6 +457,7 @@ export class Editor {
   }
 
   getSnapshot(): EditSnapshot {
+    this.commitTextEdit();
     return this.snapshot();
   }
 
@@ -484,6 +492,7 @@ export class Editor {
   getExtractSnapshot(): EditSnapshot | null {
     if (!this.selectedPageIds.length) return null;
     try {
+      this.commitTextEdit();
       return extractPages(this.snapshot(), this.selectedPageIds);
     } catch {
       return null;
@@ -1045,7 +1054,7 @@ export class Editor {
     if (handle.includes("w")) left += u;
     if (handle.includes("s")) bottom += v;
     if (handle.includes("n")) top += v;
-    const min = 12;
+    const min = MIN_OBJECT_PT;
     if (right - left < min) {
       if (handle.includes("w")) left = right - min;
       else right = left + min;
@@ -1165,6 +1174,7 @@ export class Editor {
       const text = content.innerText.replace(/\u00a0/g, " ");
       const current = this.findObject(objectId);
       if (!current || current.kind !== "text") return;
+      if (current.text !== text) this.setDirty(true);
       current.text = text;
       const synced = this.syncTextHeight(current, page);
       current.h = synced.h;
@@ -1228,14 +1238,22 @@ export class Editor {
     edit.element.removeEventListener("keydown", edit.keyHandler);
     edit.element.contentEditable = "false";
     edit.element.classList.remove("editing");
+    const original = edit.before.objects.find((o) => o.id === edit.objectId);
+    const current = this.findObject(edit.objectId);
+    if (original && current) {
+      Object.assign(current, original);
+      const el = this.objectEls.get(current.id);
+      if (el?.isConnected) this.updateObjectElement(current);
+    }
   }
 
   // ---------------------------------------------------------------- creation
 
   private async placeObjectAt(pv: PageView, point: { x: number; y: number }): Promise<void> {
     const page = pv.page;
+    const tool = this.tool;
     try {
-      if (this.tool === "text") {
+      if (tool === "text") {
         const obj = this.syncTextHeight(createTextObject(uid(), page, point), page);
         this.commit((s) => ({ ...s, objects: [...s.objects, obj] }));
         this.selectedPageIds = [page.id];
@@ -1243,7 +1261,7 @@ export class Editor {
         this.selectObject(obj.id);
         return;
       }
-      if (this.tool === "whiteout") {
+      if (tool === "whiteout") {
         const w = clamp(120 / page.baseWidth, 0.03, 0.9);
         const h = clamp(40 / page.baseHeight, 0.02, 0.9);
         const obj: WhiteoutObject = clampObject(
@@ -1266,11 +1284,22 @@ export class Editor {
         this.selectObject(obj.id);
         return;
       }
-      if (this.tool === "image" || this.tool === "signature") {
+      if (tool === "image" || tool === "signature") {
         const dataUrl =
-          this.tool === "image" ? await this.events.requestImage() : await this.events.requestSignature();
+          tool === "image" ? await this.events.requestImage() : await this.events.requestSignature();
         if (!dataUrl) return;
         const asset = await this.assetFromDataUrl(dataUrl);
+        // Dialogs/decoding are async: make sure the document/page/tool are
+        // still the same before inserting into the editor state.
+        if (
+          !this.ready ||
+          this.tool !== tool ||
+          !this.pages.includes(page) ||
+          this.pageViews.get(page.id) !== pv ||
+          pv.page !== page
+        ) {
+          return;
+        }
         const assetId = uid();
         this.assets.set(assetId, asset);
         const pageSize = pageDisplaySize(page);
@@ -1288,7 +1317,7 @@ export class Editor {
         const w = clamp(canonicalWidthPt / page.baseWidth, 0.02, 0.95);
         const h = clamp(canonicalHeightPt / page.baseHeight, 0.02, 0.95);
         const base: ImageObject | SignatureObject =
-          this.tool === "image"
+          tool === "image"
             ? {
                 id: uid(),
                 pageId: page.id,

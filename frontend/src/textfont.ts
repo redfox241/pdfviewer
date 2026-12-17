@@ -1,9 +1,19 @@
 import type { EditFontFamily, EditFontStyle, TextObject } from "./edit-types";
 
-/** True when the text fits in PDF StandardFonts WinAnsi (Latin-1) encoding. */
+// Characters in WinAnsiEncoding outside U+0020..U+007E and U+00A0..U+00FF.
+// pdf-lib maps the 0x80..0x9F slots to these code points; control characters
+// (including tab/newline) and the five undefined cp1252 slots are not
+// encodable by StandardFonts.
+const WIN_ANSI_EXTRA = new Set(
+  Array.from("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ").map((ch) => ch.codePointAt(0) ?? -1),
+);
+
+/** True when the text fits in PDF StandardFonts WinAnsi (cp1252) encoding. */
 export function isWinAnsiText(text: string): boolean {
   for (const ch of Array.from(text)) {
-    if ((ch.codePointAt(0) ?? 0) > 0xff) return false;
+    const cp = ch.codePointAt(0) ?? 0;
+    const basic = (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff);
+    if (!basic && !WIN_ANSI_EXTRA.has(cp)) return false;
   }
   return true;
 }

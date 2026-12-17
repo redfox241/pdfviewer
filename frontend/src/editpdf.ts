@@ -312,7 +312,7 @@ async function drawAnnotationsForPages(
   }
   const notes = buildNotePlans(job.annotations, presentSourcePages);
   const noteNumbers = new Map(notes.map((n) => [n.id, n.number]));
-  const hasNotes = job.annotations.some((a) => a.type === "note");
+  const hasNotes = notes.length > 0;
   let latin: PDFFont | null = null;
   if (hasNotes) latin = await doc.embedFont(StandardFonts.HelveticaBold);
 

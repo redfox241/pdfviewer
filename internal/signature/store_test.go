@@ -1,10 +1,11 @@
 package signature
 
 import (
+	"bytes"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
-	"hash/crc32"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,30 +13,13 @@ import (
 )
 
 func tinyPNG(w, h int) []byte {
-	// Minimal valid-enough PNG with IHDR, IDAT and IEND for storage tests.
-	chunk := func(typ string, data []byte) []byte {
-		out := make([]byte, 0, 12+len(data))
-		var length [4]byte
-		binary.BigEndian.PutUint32(length[:], uint32(len(data)))
-		out = append(out, length[:]...)
-		out = append(out, typ...)
-		out = append(out, data...)
-		crc := crc32.ChecksumIEEE(append([]byte(typ), data...))
-		var sum [4]byte
-		binary.BigEndian.PutUint32(sum[:], crc)
-		out = append(out, sum[:]...)
-		return out
+	// Generate a real RGBA PNG so validation exercises the full decode path.
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		panic(err)
 	}
-	ihdr := make([]byte, 13)
-	binary.BigEndian.PutUint32(ihdr[0:4], uint32(w))
-	binary.BigEndian.PutUint32(ihdr[4:8], uint32(h))
-	ihdr[8] = 8
-	ihdr[9] = 6
-	out := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
-	out = append(out, chunk("IHDR", ihdr)...)
-	out = append(out, chunk("IDAT", []byte{0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01})...)
-	out = append(out, chunk("IEND", nil)...)
-	return out
+	return buf.Bytes()
 }
 
 func b64(data []byte) string {
@@ -232,5 +216,36 @@ func TestConcurrentSaveDelete(t *testing.T) {
 	wg.Wait()
 	if len(store.List()) != 0 {
 		t.Fatalf("list after delete = %+v", store.List())
+	}
+}
+func TestSaveRejectsMalformedPNGStructure(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := tinyPNG(10, 10)
+	badCRC := append([]byte(nil), valid...)
+	badCRC[len(badCRC)-16] ^= 0xff // corrupt a CRC byte in the trailing chunks
+	truncated := append([]byte(nil), valid[:len(valid)-8]...)
+	trailing := append(append([]byte(nil), valid...), 0x00)
+	cases := map[string][]byte{
+		"bad crc":   badCRC,
+		"truncated": truncated,
+		"trailing":  trailing,
+	}
+	for name, raw := range cases {
+		if _, err := store.SavePNG(b64(raw)); err == nil {
+			t.Errorf("%s: expected rejection", name)
+		}
+	}
+	// Pixel limits reject huge dimensions before decoding them.
+	if _, err := store.SavePNG(b64(tinyPNG(maxPixelDim+1, 2))); err == nil {
+		t.Error("oversized dimension accepted")
+	}
+	if _, err := store.SavePNG(b64(tinyPNG(2048, 2049))); err == nil {
+		t.Error("oversized pixel count accepted")
+	}
+	if len(store.List()) != 0 {
+		t.Fatalf("failed saves stored signatures: %+v", store.List())
 	}
 }

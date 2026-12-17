@@ -126,6 +126,14 @@ func TestStageRejectsTraversal(t *testing.T) {
 	if _, err := store.Stage(path); err == nil {
 		t.Fatal("zip slip package was accepted")
 	}
+
+	reserved := makeZip(t, map[string][]byte{
+		"manifest.json":    manifestJSON(t, translatorManifest("https://api.example.com/v1")),
+		".CONFIG.JSON.TMP": []byte("x"),
+	})
+	if _, err := store.Stage(reserved); err == nil {
+		t.Fatal("reserved config temp name was accepted")
+	}
 }
 
 func TestInstallUpdateAndConfig(t *testing.T) {
@@ -673,5 +681,196 @@ func TestUpdateEndpointChangeClearsCredentials(t *testing.T) {
 	list := store.List()
 	if len(list) != 1 || list[0].HasKey || list[0].Enabled || list[0].Default {
 		t.Fatalf("list after endpoint change = %+v", list)
+	}
+}
+func TestCommitRollsBackWhenManifestReadFails(t *testing.T) {
+	root := t.TempDir()
+	store, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := translatorManifest("https://api.example.com/v1/chat/completions")
+	path := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err := store.Stage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(candidate.Token); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetKey(m.ID, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetEnabled(m.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a staged copy whose manifest disappears after confirmation.
+	m.Version = "1.1.0"
+	path2 := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err = store.Stage(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.staged[candidate.Token]
+	if err := os.Remove(filepath.Join(st.dir, manifestName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(candidate.Token); err == nil {
+		t.Fatal("commit succeeded with missing staged manifest")
+	}
+
+	list := store.List()
+	if len(list) != 1 || list[0].Version != "1.0.0" || !list[0].HasKey || !list[0].Enabled {
+		t.Fatalf("list after failed update = %+v", list)
+	}
+	diskManifest, err := readManifestFile(filepath.Join(root, m.ID, manifestName))
+	if err != nil || diskManifest.Version != "1.0.0" {
+		t.Fatalf("disk manifest after rollback = %+v err=%v", diskManifest, err)
+	}
+	cfg := readConfig(filepath.Join(root, m.ID, configName))
+	if cfg.APIKey != "secret" || !cfg.Enabled {
+		t.Fatalf("config after rollback = %+v", cfg)
+	}
+	if len(store.staged) != 0 {
+		t.Fatalf("staged entry not cleared: %+v", store.staged)
+	}
+	assertNoTempPluginDirs(t, root)
+
+	// A failed fresh install must not leave a half-installed directory.
+	freshRoot := t.TempDir()
+	fresh, err := New(freshRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshPath := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err = fresh.Stage(freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(fresh.staged[candidate.Token].dir, manifestName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.Commit(candidate.Token); err == nil {
+		t.Fatal("fresh commit succeeded with missing staged manifest")
+	}
+	if list := fresh.List(); len(list) != 0 {
+		t.Fatalf("fresh list after failed commit = %+v", list)
+	}
+	if _, err := os.Stat(filepath.Join(freshRoot, m.ID)); !os.IsNotExist(err) {
+		t.Fatalf("failed fresh install left target dir: %v", err)
+	}
+	assertNoTempPluginDirs(t, freshRoot)
+}
+
+func TestCommitRollsBackWhenConfigWriteFails(t *testing.T) {
+	root := t.TempDir()
+	store, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := translatorManifest("https://api.example.com/v1/chat/completions")
+	path := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err := store.Stage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(candidate.Token); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetKey(m.ID, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetEnabled(m.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	m.Version = "1.1.0"
+	path2 := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err = store.Stage(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(store.staged[candidate.Token].dir, configName+".tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(candidate.Token); err == nil {
+		t.Fatal("commit succeeded although config write failed")
+	}
+
+	list := store.List()
+	if len(list) != 1 || list[0].Version != "1.0.0" || !list[0].HasKey || !list[0].Enabled {
+		t.Fatalf("list after failed config write = %+v", list)
+	}
+	diskManifest, err := readManifestFile(filepath.Join(root, m.ID, manifestName))
+	if err != nil || diskManifest.Version != "1.0.0" {
+		t.Fatalf("disk manifest after rollback = %+v err=%v", diskManifest, err)
+	}
+	cfg := readConfig(filepath.Join(root, m.ID, configName))
+	if cfg.APIKey != "secret" || !cfg.Enabled {
+		t.Fatalf("config after rollback = %+v", cfg)
+	}
+	if len(store.staged) != 0 {
+		t.Fatalf("staged entry not cleared: %+v", store.staged)
+	}
+	assertNoTempPluginDirs(t, root)
+}
+
+func assertNoTempPluginDirs(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".old-") || strings.HasPrefix(entry.Name(), ".new-") {
+			t.Errorf("leftover temp plugin dir: %s", entry.Name())
+		}
+	}
+}
+
+func TestUpdateTargetLangChangeClearsCredentials(t *testing.T) {
+	root := t.TempDir()
+	store, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := translatorManifest("https://api.example.com/v1/chat/completions")
+	path := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err := store.Stage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(candidate.Token); err != nil {
+		t.Fatal(err)
+	}
+	list := store.List()
+	if len(list) != 1 || list[0].TargetLang != "zh-CN" {
+		t.Fatalf("initial target lang = %+v", list)
+	}
+	if err := store.SetKey(m.ID, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetEnabled(m.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	m.Version = "1.1.0"
+	m.TargetLang = "ja"
+	path2 := makeZip(t, map[string][]byte{"manifest.json": manifestJSON(t, m)})
+	candidate, err = store.Stage(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := store.Commit(candidate.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.KeyCleared || !info.DisabledForReview {
+		t.Fatalf("target lang update flags = %+v", info)
+	}
+	cfg := readConfig(filepath.Join(root, m.ID, configName))
+	if cfg.APIKey != "" || cfg.Enabled || cfg.Default {
+		t.Fatalf("config after target lang change = %+v", cfg)
 	}
 }

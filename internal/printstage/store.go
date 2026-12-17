@@ -190,11 +190,11 @@ func (s *Store) SaveTo(id, target string) error {
 	if target == "" {
 		return fmt.Errorf("未选择保存位置")
 	}
-	if job.DocPath != "" && samePath(target, job.DocPath) {
-		return fmt.Errorf("不能覆盖正在阅读的原文件")
-	}
 	if !strings.EqualFold(filepath.Ext(target), ".pdf") {
 		target += ".pdf"
+	}
+	if job.DocPath != "" && samePath(target, job.DocPath) {
+		return fmt.Errorf("不能覆盖正在阅读的原文件")
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -308,10 +308,32 @@ func (s *Store) ClearAll() error {
 }
 
 func samePath(a, b string) bool {
-	aa, errA := filepath.Abs(a)
-	bb, errB := filepath.Abs(b)
-	if errA != nil || errB != nil {
-		return a == b
+	return strings.EqualFold(resolvePathForCompare(a), resolvePathForCompare(b))
+}
+
+func resolvePathForCompare(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
 	}
-	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
+	clean := filepath.Clean(abs)
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return eval
+	}
+	// The target (or some of its parents) may not exist yet. Resolve the
+	// deepest existing ancestor and append the remaining path components.
+	cur := clean
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		if eval, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(append([]string{eval}, suffix...)...)
+		}
+		cur = parent
+	}
+	return clean
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -921,6 +922,7 @@ func (a *App) PickImage() (string, error) {
 }
 
 func readImageDataURL(path string) (string, error) {
+	const maxImageBytes = 20 << 20
 	ext := strings.ToLower(filepath.Ext(path))
 	mime := map[string]string{
 		".png":  "image/png",
@@ -940,12 +942,38 @@ func readImageDataURL(path string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("这是一个文件夹")
 	}
-	if info.Size() > 20<<20 {
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("不是普通文件")
+	}
+	if info.Size() > maxImageBytes {
 		return "", fmt.Errorf("图片过大（上限 20 MB）")
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("无法读取图片：%w", err)
+	}
+	defer f.Close()
+	// Re-check the opened descriptor and cap the read, guarding against the
+	// file changing between Stat and ReadFile.
+	opened, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("无法读取图片：%w", err)
+	}
+	if opened.IsDir() {
+		return "", fmt.Errorf("这是一个文件夹")
+	}
+	if !opened.Mode().IsRegular() {
+		return "", fmt.Errorf("不是普通文件")
+	}
+	if opened.Size() > maxImageBytes {
+		return "", fmt.Errorf("图片过大（上限 20 MB）")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("无法读取图片：%w", err)
+	}
+	if len(raw) > maxImageBytes {
+		return "", fmt.Errorf("图片过大（上限 20 MB）")
 	}
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw), nil
 }
@@ -995,9 +1023,20 @@ func resolvePathForCompare(path string) string {
 	if eval, err := filepath.EvalSymlinks(clean); err == nil {
 		return eval
 	}
-	dir := filepath.Dir(clean)
-	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(evalDir, filepath.Base(clean))
+	// The target (or some of its parents) may not exist yet. Resolve the
+	// deepest existing ancestor and append the remaining path components.
+	cur := clean
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		if eval, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(append([]string{eval}, suffix...)...)
+		}
+		cur = parent
 	}
 	return clean
 }

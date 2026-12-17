@@ -181,3 +181,48 @@ func TestStageCopiesLargeEnoughBody(t *testing.T) {
 		t.Fatalf("size = %d, want %d", info.Size(), len(body))
 	}
 }
+func TestSaveToRejectsSourceOverwriteThroughExtensionAndSymlinks(t *testing.T) {
+	s := newStore(t)
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(realDir, "book.pdf")
+	if err := os.WriteFile(source, []byte("%PDF-1.4 original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.Stage(strings.NewReader("%PDF-1.7 edited"), source, "book.pdf", false)
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+
+	// The .pdf suffix is added before comparing, so "book" must not resolve to
+	// the existing "book.pdf".
+	if err := s.SaveTo(job.ID, filepath.Join(realDir, "book")); err == nil {
+		t.Fatal("extensionless target overwrote source")
+	}
+
+	// A symlinked parent directory must not bypass the source check.
+	linkDir := filepath.Join(dir, "alias")
+	if err := os.Symlink(realDir, linkDir); err == nil {
+		if err := s.SaveTo(job.ID, filepath.Join(linkDir, "book.pdf")); err == nil {
+			t.Fatal("symlinked parent directory bypassed source protection")
+		}
+	}
+
+	// A symlink pointing directly at the source file must also be rejected.
+	linkFile := filepath.Join(dir, "alias.pdf")
+	if err := os.Symlink(source, linkFile); err == nil {
+		if err := s.SaveTo(job.ID, linkFile); err == nil {
+			t.Fatal("symlink to source bypassed source protection")
+		}
+	}
+
+	if raw, _ := os.ReadFile(source); string(raw) != "%PDF-1.4 original" {
+		t.Fatalf("source changed to %q", raw)
+	}
+	if _, ok := s.Get(job.ID); !ok {
+		t.Fatal("failed saves consumed the staged job")
+	}
+}

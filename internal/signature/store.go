@@ -3,12 +3,15 @@
 package signature
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
+	"image/png"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,7 +23,8 @@ import (
 const (
 	maxBytes    = 2 << 20
 	maxCount    = 50
-	maxPixelDim = 10000
+	maxPixelDim = 4096
+	maxPixels   = 4 << 20
 	indexName   = "index.json"
 )
 
@@ -129,6 +133,56 @@ func (s *Store) List() []Signature {
 	return out
 }
 
+func validatePNGChunks(raw []byte) error {
+	if len(raw) < 8 {
+		return fmt.Errorf("签名图片不是有效的 PNG")
+	}
+	off := 8
+	first := true
+	seenIDAT := false
+	seenIEND := false
+	for off < len(raw) {
+		if len(raw)-off < 12 {
+			return fmt.Errorf("签名图片不是有效的 PNG")
+		}
+		length := binary.BigEndian.Uint32(raw[off : off+4])
+		if uint64(length) > uint64(len(raw)-off-12) {
+			return fmt.Errorf("签名图片不是有效的 PNG")
+		}
+		typ := string(raw[off+4 : off+8])
+		dataEnd := off + 8 + int(length)
+		wantCRC := binary.BigEndian.Uint32(raw[dataEnd : dataEnd+4])
+		gotCRC := crc32.ChecksumIEEE(raw[off+4 : dataEnd])
+		if wantCRC != gotCRC {
+			return fmt.Errorf("签名图片不是有效的 PNG")
+		}
+		if first {
+			if typ != "IHDR" || length != 13 {
+				return fmt.Errorf("签名图片缺少 IHDR 头")
+			}
+			first = false
+		} else if typ == "IHDR" {
+			return fmt.Errorf("签名图片不是有效的 PNG")
+		}
+		if typ == "IDAT" {
+			seenIDAT = true
+		}
+		if typ == "IEND" {
+			if length != 0 {
+				return fmt.Errorf("签名图片不是有效的 PNG")
+			}
+			seenIEND = true
+			off = dataEnd + 4
+			break
+		}
+		off = dataEnd + 4
+	}
+	if !seenIDAT || !seenIEND || off != len(raw) {
+		return fmt.Errorf("签名图片不是有效的 PNG")
+	}
+	return nil
+}
+
 func decodePNG(dataURL string) ([]byte, int, int, error) {
 	s := strings.TrimSpace(dataURL)
 	if strings.HasPrefix(strings.ToLower(s), "data:") {
@@ -149,19 +203,19 @@ func decodePNG(dataURL string) ([]byte, int, int, error) {
 	if len(raw) < 24 {
 		return nil, 0, 0, fmt.Errorf("签名图片不是有效的 PNG")
 	}
-	sig := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
-	for i := range sig {
-		if raw[i] != sig[i] {
-			return nil, 0, 0, fmt.Errorf("签名图片不是有效的 PNG")
-		}
+	if err := validatePNGChunks(raw); err != nil {
+		return nil, 0, 0, err
 	}
-	if string(raw[12:16]) != "IHDR" {
-		return nil, 0, 0, fmt.Errorf("签名图片缺少 IHDR 头")
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("签名图片不是有效的 PNG")
 	}
-	w := int(binary.BigEndian.Uint32(raw[16:20]))
-	h := int(binary.BigEndian.Uint32(raw[20:24]))
-	if w <= 0 || h <= 0 || w > maxPixelDim || h > maxPixelDim {
+	w, h := cfg.Width, cfg.Height
+	if w <= 0 || h <= 0 || w > maxPixelDim || h > maxPixelDim || w > maxPixels/h {
 		return nil, 0, 0, fmt.Errorf("签名图片尺寸无效")
+	}
+	if _, err := png.Decode(bytes.NewReader(raw)); err != nil {
+		return nil, 0, 0, fmt.Errorf("签名图片不是有效的 PNG")
 	}
 	return raw, w, h, nil
 }

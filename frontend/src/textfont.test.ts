@@ -13,9 +13,27 @@ import {
 describe("text font resolution", () => {
   it("detects WinAnsi vs CJK/non-Latin text", () => {
     expect(isWinAnsiText("Hello, café")).toBe(true);
+    expect(isWinAnsiText("€“”‘’–—…Œœ™")).toBe(true);
     expect(isWinAnsiText("Hello 中文")).toBe(false);
     expect(isWinAnsiText("Привет")).toBe(false);
     expect(isWinAnsiText("")).toBe(true);
+  });
+
+  it("rejects control characters and unsupported cp1252 slots", () => {
+    for (const text of [
+      "tab\there",
+      "line\nbreak",
+      "carriage\rreturn",
+      "\u001f",
+      "\u007f",
+      "\u0080",
+      "\u0081",
+      "\u0085",
+      "\u009f",
+    ]) {
+      expect(isWinAnsiText(text)).toBe(false);
+    }
+    expect(effectiveFontFamily({ fontFamily: "helvetica", text: "line\nbreak" })).toBe("noto-sans");
   });
 
   it("falls back to Noto Sans for non-WinAnsi text in standard families", () => {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -361,6 +362,16 @@ func TestPickImage(t *testing.T) {
 	if _, err := h.app.PickImage(); err == nil || !strings.Contains(err.Error(), "过大") {
 		t.Fatalf("oversized image err = %v", err)
 	}
+
+	if runtime.GOOS != "windows" {
+		special := filepath.Join(h.dir, "special.png")
+		if err := os.Symlink("/dev/null", special); err == nil {
+			h.nextOpen = special
+			if _, err := h.app.PickImage(); err == nil || !strings.Contains(err.Error(), "普通文件") {
+				t.Fatalf("non-regular image err = %v", err)
+			}
+		}
+	}
 }
 
 func TestSignatureBindings(t *testing.T) {
@@ -404,8 +415,10 @@ func TestSignatureBindings(t *testing.T) {
 }
 
 func makeMinimalPNG() []byte {
-	// 1x1 RGBA PNG header + IDAT/IEND are not verified by the signature store
-	// (only magic/IHDR are). Keep a valid header for binding tests.
-	out := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 10, 0, 0, 0, 10, 8, 6, 0, 0, 0, 0}
-	return out
+	// 1x1 transparent RGBA PNG used by signature binding tests.
+	raw, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+	if err != nil {
+		panic(err)
+	}
+	return raw
 }

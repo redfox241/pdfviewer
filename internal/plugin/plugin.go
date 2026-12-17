@@ -530,11 +530,10 @@ func (s *Store) Commit(token string) (Info, error) {
 		_ = os.RemoveAll(st.dir)
 		delete(s.staged, token)
 	}
-	if existing, ok := s.plugins[st.candidate.ID]; ok {
-		if compareVersion(st.candidate.Version, existing.manifest.Version) < 0 {
-			cleanupStaged()
-			return Info{}, fmt.Errorf("%w: 已安装 %s，新包为 %s", ErrVersionTooOld, existing.manifest.Version, st.candidate.Version)
-		}
+	existing, hadExisting := s.plugins[st.candidate.ID]
+	if hadExisting && compareVersion(st.candidate.Version, existing.manifest.Version) < 0 {
+		cleanupStaged()
+		return Info{}, fmt.Errorf("%w: 已安装 %s，新包为 %s", ErrVersionTooOld, existing.manifest.Version, st.candidate.Version)
 	}
 
 	target := filepath.Join(s.root, st.candidate.ID)
@@ -543,11 +542,12 @@ func (s *Store) Commit(token string) (Info, error) {
 	_ = os.RemoveAll(tmpNew)
 	if err := os.Rename(st.dir, tmpNew); err != nil {
 		if err := copyTree(st.dir, tmpNew); err != nil {
+			_ = os.RemoveAll(tmpNew)
 			return Info{}, err
 		}
 	}
 	var oldConfig config
-	if existing, ok := s.plugins[st.candidate.ID]; ok {
+	if hadExisting {
 		oldConfig = existing.config
 		if err := os.Rename(target, backup); err != nil {
 			_ = os.RemoveAll(tmpNew)
@@ -556,18 +556,34 @@ func (s *Store) Commit(token string) (Info, error) {
 		}
 	}
 	if err := os.Rename(tmpNew, target); err != nil {
-		if _, ok := s.plugins[st.candidate.ID]; ok {
+		if hadExisting {
 			_ = os.Rename(backup, target)
 		}
 		_ = os.RemoveAll(tmpNew)
 		cleanupStaged()
 		return Info{}, err
 	}
-	_ = os.RemoveAll(backup)
+	rollback := func() {
+		_ = os.RemoveAll(target)
+		if hadExisting {
+			_ = os.Rename(backup, target)
+		}
+		cleanupStaged()
+	}
 
 	m, err := readManifestFile(filepath.Join(target, manifestName))
 	if err != nil {
+		rollback()
 		return Info{}, err
+	}
+	if err := validateManifest(&m); err != nil {
+		rollback()
+		return Info{}, err
+	}
+	if m.ID != st.candidate.ID || m.Kind != st.candidate.Kind ||
+		m.Version != st.candidate.Version || m.Name != st.candidate.Name {
+		rollback()
+		return Info{}, fmt.Errorf("%w: manifest 与暂存包不一致", ErrInvalidPackage)
 	}
 
 	// An update can change where a translator sends data. Never let a new
@@ -575,7 +591,7 @@ func (s *Store) Commit(token string) (Info, error) {
 	// the plugin until the user has reviewed the change.
 	keyCleared := false
 	disabledForReview := false
-	if existing, ok := s.plugins[st.candidate.ID]; ok && manifestIdentityChanged(existing.manifest, m) {
+	if hadExisting && manifestIdentityChanged(existing.manifest, m) {
 		keyCleared = oldConfig.APIKey != "" || oldConfig.AppID != ""
 		oldConfig.APIKey = ""
 		oldConfig.AppID = ""
@@ -586,8 +602,10 @@ func (s *Store) Commit(token string) (Info, error) {
 
 	p := &installed{manifest: m, config: oldConfig, size: dirSize(target), dir: target}
 	if err := s.writeConfigLocked(p); err != nil {
+		rollback()
 		return Info{}, err
 	}
+	_ = os.RemoveAll(backup)
 	s.plugins[m.ID] = p
 	cleanupStaged()
 	info := infoOf(p)
@@ -601,6 +619,7 @@ func manifestIdentityChanged(old, next Manifest) bool {
 		old.Provider != next.Provider ||
 		old.Endpoint != next.Endpoint ||
 		old.Model != next.Model ||
+		old.TargetLang != next.TargetLang ||
 		old.Data != next.Data
 }
 
@@ -663,7 +682,7 @@ func extractZip(zr *zip.Reader, dir string, limit int64) error {
 			return fmt.Errorf("%w: 非法文件路径", ErrInvalidPackage)
 		}
 		rel := filepath.FromSlash(clean)
-		if rel == configName {
+		if strings.EqualFold(rel, configName) || strings.EqualFold(rel, configName+".tmp") {
 			return fmt.Errorf("%w: 保留了内部文件名 %s", ErrInvalidPackage, configName)
 		}
 		dst := filepath.Join(dir, rel)
